@@ -1,0 +1,10 @@
+# Core runtime for sucor.py. Requires Python >= 3.11.
+# Install with: pip install -r requirements.txt   (or: pip install .)
+numpy>=2.0
+scipy>=1.13
+torch>=2.4
+nibabel>=5.2
+threadpoolctl>=3.1
+
+# Optional: needed by --eddy (eddy-current and motion correction)
+# dipy>=1.10

@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.ruff_cache/
+dist/
+.DS_Store
+
+# Image data does not belong in the repository
+*.nii.gz
