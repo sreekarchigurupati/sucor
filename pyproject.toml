@@ -1,0 +1,44 @@
+[project]
+name = "sucor"
+version = "1.0.0"
+description = "SuCor: sum-conserving distortion correction of opposite-phase-encoding EPI pairs (dMRI/fMRI), built on closed-form optimal transport."
+readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+keywords = ["MRI", "EPI", "diffusion MRI", "fMRI", "susceptibility distortion correction"]
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+]
+dependencies = [
+    "nibabel>=5.2",
+    "numpy>=2.0",
+    "scipy>=1.13",
+    "threadpoolctl>=3.1",
+]
+
+[project.optional-dependencies]
+# --device webgpu runs the refinement on a GPU
+webgpu = ["wgpu>=0.19"]
+# --eddy needs nothing extra any more; kept so that "sucor[dipy]" still installs
+dipy = []
+
+[project.scripts]
+sucor = "sucor:main"
+sucor-batch = "sucor_batch:main"
+
+[project.urls]
+Repository = "https://github.com/sreekarchigurupati/sucor"
+
+[build-system]
+requires = ["setuptools>=68", "Cython>=3.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["sucor", "sucor_eddy", "sucor_batch", "sucor_webgpu", "sucor_wgsl"]
+
+[dependency-groups]
+# wgpu: the WebGPU tests run where there is a GPU
+dev = ["pytest>=8", "Cython>=3.0", "setuptools>=68", "wgpu>=0.19", "tqdm>=4.60"]

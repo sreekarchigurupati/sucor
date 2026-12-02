@@ -1,0 +1,11 @@
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!sucor.py
+!sucor_eddy.py
+!sucor_batch.py
+!setup.py
+!sucor_kernels.pyx
+!sucor_webgpu.py
+!sucor_wgsl.py

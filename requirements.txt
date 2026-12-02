@@ -1,0 +1,9 @@
+# Runtime dependencies of SuCor. Requires Python >= 3.11.
+# The compiled kernels need a build, so install the package itself: pip install .
+numpy>=2.0
+scipy>=1.13
+nibabel>=5.2
+threadpoolctl>=3.1
+
+# Optional: --device webgpu (the refinement on a GPU)
+# wgpu>=0.19

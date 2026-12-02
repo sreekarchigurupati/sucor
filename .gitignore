@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.ruff_cache/
+dist/
+.DS_Store
+
+# Image data does not belong in the repository
+*.nii.gz
+
+# Build output of the compiled kernels
+*.so
+*.pyd
+sucor_kernels.c
+build/
+*.egg-info/
