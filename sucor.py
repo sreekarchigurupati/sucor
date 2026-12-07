@@ -2693,6 +2693,155 @@ def sucor_batch(pairs, jobs=None, return_info=False, **kw):
 
 
 # ============================================================================
+# Observability and uncertainty
+# ============================================================================
+
+
+def field_compression(field, pe_axis=0):
+    """Per-voxel one-sided maximum PE gradient magnitude ``max(|u[i+1]-u[i]|, |u[i]-u[i-1]|)``.
+
+    Unlike a 2-voxel central difference, the one-sided maximum matches the exact
+    diffeomorphic slope constraint enforced along PE lines (``|du/dPE| <= 0.99``)
+    without diluting 1-voxel pile-up transitions. Values approaching 1 mark
+    non-invertible signal pile-up where distinct anatomical locations collapse
+    into the same voxel.
+    """
+    f = np.moveaxis(np.asarray(field, dtype=np.float64), pe_axis, -1)
+    if f.shape[-1] < 2:
+        return np.zeros(f.shape, dtype=np.float32)
+    diff = np.abs(np.diff(f, axis=-1))
+    comp = np.zeros_like(f)
+    comp[..., :-1] = np.maximum(comp[..., :-1], diff)
+    comp[..., 1:] = np.maximum(comp[..., 1:], diff)
+    return np.moveaxis(comp, -1, pe_axis).astype(np.float32)
+
+
+def _noise_sigma_second_diff(img, mask):
+    """Estimate additive Gaussian image noise from slice-axis second differences via MAD."""
+    if img.shape[2] < 3:
+        return 0.0
+    d = img[:, :, :-2] - 2.0 * img[:, :, 1:-1] + img[:, :, 2:]
+    v = d[mask[:, :, 1:-1]]
+    if v.size < 16:
+        return 0.0
+    return float(np.median(np.abs(v - np.median(v))) / (0.67448975 * np.sqrt(6.0)))
+
+
+def estimate_uncertainty(
+    data_plus,
+    data_minus,
+    field=None,
+    corr_plus=None,
+    corr_minus=None,
+    *,
+    pe_axis=0,
+    voxel_sizes=None,
+    n_samples=0,
+    noise_sigma=None,
+    pileup_threshold=0.85,
+    seed=0,
+    info=None,
+    tau_charb=1.5,
+    refine=True,
+    align_arms=True,
+    harmonize_gain=True,
+    denoise_every=10,
+    field_scale=1.0,
+    device="cpu",
+    verbose=False,
+):
+    """Compute per-voxel observability maps and optional noise-perturbation uncertainty.
+
+    Always returns:
+      - ``compression``: float32 one-sided max ``|du/dPE|`` (``field_compression``).
+      - ``pileup_mask``: bool array where ``compression >= pileup_threshold``.
+      - ``misfit``: float32 smoothed relative residual ``|c+ - c-| / mean(c+, c-)``
+        between the corrected opposite-PE b0 volumes on the PE+ grid.
+
+    When ``n_samples >= 2``, estimates additive image noise ``sigma`` (unless
+    supplied via ``noise_sigma``), re-runs ``sucor()`` ``n_samples`` times on
+    seeded Gaussian noise perturbations of the 3-D b0 pair, and also returns:
+      - ``field_sd``: float32 per-voxel displacement standard deviation (voxels,
+        ``ddof=1``) across the ``n_samples`` perturbed solves.
+      - ``noise_sigma``: float noise standard deviation used for perturbations.
+    """
+    if n_samples < 0 or n_samples == 1:
+        raise ValueError("n_samples must be 0 or at least 2")
+    if not (0.0 < float(pileup_threshold) <= 1.0):
+        raise ValueError("pileup_threshold must lie in (0, 1]")
+
+    a = np.asarray(data_plus[..., 0] if np.ndim(data_plus) == 4 else data_plus, dtype=np.float64)
+    b = np.asarray(data_minus[..., 0] if np.ndim(data_minus) == 4 else data_minus, dtype=np.float64)
+    if voxel_sizes is None:
+        voxel_sizes = [1.25, 1.25, 1.25]
+
+    sucor_kw = dict(
+        pe_axis=pe_axis,
+        tau_charb=tau_charb,
+        refine=refine,
+        align_arms=align_arms,
+        harmonize_gain=harmonize_gain,
+        denoise_every=denoise_every,
+        voxel_sizes=voxel_sizes,
+        field_scale=field_scale,
+        device=device,
+        verbose=verbose,
+    )
+
+    run_info = dict(info) if info is not None else {}
+    if field is None:
+        c_p, c_m, field, _ = sucor(a, b, info_out=run_info, **sucor_kw)
+    else:
+        field = np.asarray(field, dtype=np.float64)
+        if corr_plus is not None and corr_minus is not None:
+            c_p = np.asarray(corr_plus[..., 0] if np.ndim(corr_plus) == 4 else corr_plus, dtype=np.float64)
+            c_m = np.asarray(corr_minus[..., 0] if np.ndim(corr_minus) == 4 else corr_minus, dtype=np.float64)
+            if run_info.get("minus_affine") is not None:
+                c_m = minus_to_plus(c_m, run_info, voxel_sizes)
+        else:
+            b_al = b
+            if run_info.get("minus_affine") is not None:
+                b_al = _apply_world_affine(b, np.asarray(run_info["minus_affine"], dtype=np.float64),
+                                           a.shape, voxel_sizes)
+            f_est = field / float(field_scale) if field_scale != 1.0 else field
+            c_p, c_m = _apply_field_to_4d(a, b_al, np.moveaxis(f_est, pe_axis, -1), pe_axis)
+
+    compression = field_compression(field, pe_axis=pe_axis)
+    pileup_mask = compression >= float(pileup_threshold)
+    mean_c = 0.5 * (c_p + c_m)
+    misfit = (
+        gaussian_filter(np.abs(c_p - c_m), 1.0)
+        / np.maximum(gaussian_filter(mean_c, 3.0), 1e-6)
+    ).astype(np.float32)
+
+    field_sd = None
+    sig = None
+    if n_samples >= 2:
+        head = (a > 0.08 * a.max()) | (b > 0.08 * b.max()) if (a.max() > 0 or b.max() > 0) else np.ones_like(a, bool)
+        if noise_sigma is None:
+            sig = 0.5 * (_noise_sigma_second_diff(a, head) + _noise_sigma_second_diff(b, head))
+        else:
+            sig = float(noise_sigma)
+        rng = np.random.default_rng(seed)
+        fields = []
+        for _ in range(int(n_samples)):
+            ap_n = a + rng.normal(0.0, sig, a.shape)
+            bp_n = b + rng.normal(0.0, sig, b.shape)
+            _, _, f_k, _ = sucor(ap_n, bp_n, **{**sucor_kw, "verbose": False})
+            fields.append(np.asarray(f_k, dtype=np.float32))
+        field_sd = np.std(np.stack(fields, axis=0), axis=0, ddof=1).astype(np.float32)
+
+    return {
+        "compression": compression,
+        "pileup_mask": pileup_mask,
+        "misfit": misfit,
+        "field_sd": field_sd,
+        "noise_sigma": sig,
+        "pileup_threshold": float(pileup_threshold),
+    }
+
+
+# ============================================================================
 # Command line
 # ============================================================================
 
@@ -2961,6 +3110,16 @@ def main():
     ap.add_argument("--bvecs-plus", help="bvecs for --plus (needed with --eddy)")
     ap.add_argument("--bvals-minus", help="bvals for --minus (needed with --eddy)")
     ap.add_argument("--bvecs-minus", help="bvecs for --minus (needed with --eddy)")
+    ap.add_argument("--observability", action="store_true",
+                    help="Also write per-voxel observability maps (*_compression.nii.gz, "
+                         "*_pileup_mask.nii.gz, *_misfit.nii.gz).")
+    ap.add_argument("--uncertainty", type=int, default=0, metavar="K",
+                    help="Run K noise-perturbed solves (K >= 2) to estimate per-voxel field "
+                         "standard deviation (*_field_sd.nii.gz) alongside observability maps.")
+    ap.add_argument("--pileup-threshold", type=float, default=0.85,
+                    help="One-sided max |du/dPE| threshold for *_pileup_mask.nii.gz (default 0.85).")
+    ap.add_argument("--uncertainty-seed", type=int, default=0,
+                    help="Random seed for --uncertainty noise perturbations (default 0).")
     ap.add_argument("--config", metavar="FILE",
                     help="TOML or JSON file of settings. [options]: any option of this "
                          "command, by its long name with underscores (tau_charb = 2.0, "
@@ -2991,6 +3150,10 @@ def main():
         if args.n_cpus < 1:
             ap.error("--n-cpus must be a positive integer")
         os.environ["SUCOR_N_CPUS"] = str(args.n_cpus)
+    if args.uncertainty < 0 or args.uncertainty == 1:
+        ap.error("--uncertainty must be 0 or at least 2")
+    if not (0.0 < args.pileup_threshold <= 1.0):
+        ap.error("--pileup-threshold must lie in (0, 1]")
     if not args.plus or not args.minus:
         ap.error("--plus and --minus are required")
     if args.mode == "fmri" and not args.bold:
@@ -3097,11 +3260,41 @@ def main():
         info_out=info,
     )
 
+    def _save_uncertainty(c_p_arg, c_m_arg):
+        if not (args.observability or args.uncertainty >= 2):
+            return
+        unc = estimate_uncertainty(
+            plus, minus,
+            field=field,
+            corr_plus=c_p_arg,
+            corr_minus=c_m_arg,
+            pe_axis=args.pe_axis,
+            voxel_sizes=vox,
+            n_samples=args.uncertainty,
+            pileup_threshold=args.pileup_threshold,
+            seed=args.uncertainty_seed,
+            info=info,
+            tau_charb=args.tau_charb,
+            refine=not args.no_refine,
+            align_arms=not args.no_align_arms,
+            harmonize_gain=not args.no_gain,
+            denoise_every=args.denoise_every,
+            field_scale=field_scale,
+            device=args.device,
+        )
+        save(f"{stems['pair']}_compression.nii.gz", unc["compression"], plus_aff)
+        nib.Nifti1Image(unc["pileup_mask"].astype(np.uint8), plus_aff).to_filename(
+            os.path.join(args.out_dir, f"{stems['pair']}_pileup_mask.nii.gz"))
+        save(f"{stems['pair']}_misfit.nii.gz", unc["misfit"], plus_aff)
+        if unc["field_sd"] is not None:
+            save(f"{stems['pair']}_field_sd.nii.gz", unc["field_sd"], plus_aff)
+
     if args.mode == "fmri":
         save(f"{stems['bold']}_corrected.nii.gz",
              c_plus if args.bold_pe == "plus" else c_minus, bold_aff)
         save(f"{stems['pair']}_field.nii.gz", field, plus_aff)
         save(f"{stems['pair']}_jacobian.nii.gz", jacobian, plus_aff)
+        _save_uncertainty(None, None)
         print(f"Saved to {args.out_dir}/")
         return
 
@@ -3120,6 +3313,7 @@ def main():
     save(f"{stems['minus']}_corrected.nii.gz", c_minus, minus_aff)
     save(f"{stems['pair']}_field.nii.gz", field, plus_aff)
     save(f"{stems['pair']}_jacobian.nii.gz", jacobian, plus_aff)
+    _save_uncertainty(c_plus, c_minus)
     print(f"Saved to {args.out_dir}/")
 
 

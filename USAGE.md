@@ -1,4 +1,4 @@
-# Using SuCor
+# SuCor: quick start
 
 SuCor corrects susceptibility (B0) distortion in opposite phase-encoding (PE) EPI
 pairs. It estimates one scalar PE-axis displacement field from a blip-up/blip-down
@@ -9,30 +9,32 @@ single resampling.
 
 The correction algorithm is in `sucor.py`; `sucor_eddy.py` is the eddy-current and
 motion correction behind `--eddy`; `sucor_batch.py` schedules independent pairs
-without changing either. The method is described in `METHOD.md`.
+without changing either. The longer method write-up is in `README.md`.
 
 ## Install
 
 Requires Python ≥ 3.11 and a C compiler: the inner loops are a small compiled module
 (`sucor_kernels.pyx`), built when the package is installed. Deps are numpy, scipy,
 nibabel and threadpoolctl. Neither PyTorch nor DIPY is needed, also not for `--eddy`.
-To run the refinement on a GPU (`--device webgpu`), add the `webgpu` extra, which
-installs `wgpu`.
+To run the refinement on a GPU (`--device webgpu`), add the `webgpu` extra
+(`pip install .[webgpu]`), which installs `wgpu`.
 
-With pip, in a Python ≥ 3.11 environment:
-
-```bash
-pip install "sucor @ git+https://github.com/sreekarchigurupati/sucor"
-```
-
-From a clone, with uv and the pinned `uv.lock`:
+With uv (recommended, uses the pinned `uv.lock`):
 
 ```bash
 uv sync          # creates the venv and installs deps
 ```
 
-Then prefix the commands below with `uv run`, or activate the venv. `README.md`
-shows how to run the container image.
+Then prefix commands with `uv run`, or activate the venv.
+
+With plain pip (in a Python ≥ 3.11 venv):
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install .
+```
+
+Then drop the `uv run` prefix from the examples below.
 
 ## Which command for which data
 
@@ -109,7 +111,7 @@ overwrite each other.
 ### Diffusion, the basic case
 
 ```bash
-sucor --plus dwi_LR.nii.gz --minus dwi_RL.nii.gz
+uv run python sucor.py --plus dwi_LR.nii.gz --minus dwi_RL.nii.gz
 ```
 
 The same command covers a series with a single reverse b0
@@ -119,7 +121,7 @@ of each input is corrected with the one field.
 ### Non-default PE axis and a GPU
 
 ```bash
-sucor --plus dwi_LR.nii.gz --minus dwi_RL.nii.gz \
+uv run python sucor.py --plus dwi_LR.nii.gz --minus dwi_RL.nii.gz \
     --pe-axis 1 --device webgpu
 ```
 
@@ -136,12 +138,12 @@ grid, and the rotated b-vectors `dwi_LR_eddy_rotated_bvecs` and
 `dwi_RL_eddy_rotated_bvecs`:
 
 ```bash
-sucor --plus dwi_LR.nii.gz --minus dwi_RL.nii.gz --eddy \
+uv run python sucor.py --plus dwi_LR.nii.gz --minus dwi_RL.nii.gz --eddy \
     --bvals-plus LR.bval --bvecs-plus LR.bvec \
     --bvals-minus RL.bval --bvecs-minus RL.bvec
 ```
 
-The method is data-driven (`sucor_eddy.py`): each volume is
+This is the data-driven method of the paper (`sucor_eddy.py`): each volume is
 registered to a Gaussian-process prediction of itself from the other volumes (rigid
 motion plus a low-order eddy field along PE), the corrections are applied together
 with the susceptibility field in one resampling, and the loop runs twice
@@ -156,7 +158,7 @@ single-PE BOLD series. Give `--bold-pe minus` if the BOLD was acquired in the
 PE- direction and there are no JSON sidecars to read that from:
 
 ```bash
-sucor --mode fmri \
+uv run python sucor.py --mode fmri \
     --plus fmap_LR.nii.gz --minus fmap_RL.nii.gz \
     --bold task_bold.nii.gz --bold-pe plus
 ```
@@ -174,13 +176,33 @@ to have different readouts, SuCor rescales automatically from co-located BIDS JS
 sidecars (e.g. `dwi_LR.json`), or you can pass them explicitly:
 
 ```bash
-sucor --mode fmri --plus fmap_LR.nii.gz --minus fmap_RL.nii.gz \
+uv run python sucor.py --mode fmri --plus fmap_LR.nii.gz --minus fmap_RL.nii.gz \
     --bold task_bold.nii.gz \
     --readout-estimate 0.0342 --readout-apply 0.0581
 ```
 
 Supply neither (and have no sidecars) to skip rescaling. Supplying one side but
 not the other is an error, since no ratio can be formed.
+
+### Per-voxel observability and uncertainty maps
+
+Add `--observability` to write per-voxel physical observability maps at negligible
+extra cost, or `--uncertainty K` (`K >= 2`, e.g. `8`) to also estimate per-voxel
+field noise standard deviation over `K` noise-perturbed solves:
+
+```bash
+sucor --plus dwi_LR.nii.gz --minus dwi_RL.nii.gz --observability
+sucor --plus dwi_LR.nii.gz --minus dwi_RL.nii.gz --uncertainty 8 --pileup-threshold 0.85
+```
+
+Outputs written alongside the corrected volumes:
+
+- `*_compression.nii.gz`: one-sided max PE strain `max(|u[i+1]-u[i]|, |u[i]-u[i-1]|)`.
+- `*_pileup_mask.nii.gz`: binary mask (`uint8`) where `compression >= --pileup-threshold`.
+- `*_misfit.nii.gz`: smoothed relative residual between corrected opposite-PE b0 images.
+- `*_field_sd.nii.gz` (`--uncertainty K` only): per-voxel displacement s.d. (voxels) across `K` noise repeats.
+
+From Python, call `sucor.field_compression(field, pe_axis=...)` or `sucor.estimate_uncertainty(...)`.
 
 ## Correcting a cohort in parallel
 
@@ -194,7 +216,7 @@ manifest directory):
 ```
 
 ```bash
-sucor-batch pairs.jsonl
+uv run sucor-batch pairs.jsonl
 ```
 
 The scheduler budgets installed RAM, not currently free RAM. On a Mac,
@@ -202,7 +224,7 @@ inactive applications may release or compress memory; for example, to choose
 two concurrent jobs with four threads each:
 
 ```bash
-sucor-batch pairs.jsonl --jobs 2 --threads-per-job 4
+uv run sucor-batch pairs.jsonl --jobs 2 --threads-per-job 4
 ```
 
 Automatic and explicit scheduling both reserve 1 GiB for the system and
@@ -254,9 +276,9 @@ for your own platform before relying on it.
 
 Every option of the command and every constant of the method can be set in one TOML or JSON file:
 
-```bash
-sucor --plus LR.nii.gz --minus RL.nii.gz --config settings.toml
-sucor --print-config > settings.json     # everything in force, as a valid file
+```
+python sucor.py --plus LR.nii.gz --minus RL.nii.gz --config settings.toml
+python sucor.py --print-config > settings.json     # everything in force, as a valid file
 ```
 
 ```toml

@@ -37,7 +37,7 @@ jobs:
           load: true
           tags: sucor:test
       - run: docker run --rm sucor:test --help
-      - run: docker run --rm --entrypoint python sucor:test -c "import sucor, sucor_eddy, sucor_batch, sucor_kernels"
+      - run: docker run --rm --entrypoint python sucor:test -c "import sucor, sucor_eddy, sucor_batch, sucor_kernels; assert hasattr(sucor, 'estimate_uncertainty') and hasattr(sucor, 'field_compression')"
       - name: Build for both platforms and push
         uses: docker/build-push-action@v6
         with:
