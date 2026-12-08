@@ -440,6 +440,34 @@ def _register_low_order_field(a, p, n, edges, order, mask_last, *, n_gn=3, cdf=N
     return (B @ coef).reshape(sh)
 
 
+def _fit_volume_eddy_field(acq, pred, pe_axis, *, field_model="linear"):
+    """Fit the low-order PE eddy field bringing ``acq`` onto ``pred`` (no final resample).
+
+    Returns ``(field, cdf, pe_last_shape)`` where ``field`` has the PE axis last.
+    """
+    if field_model not in ("linear", "quadratic"):
+        raise ValueError(
+            f'field_model must be "linear" or "quadratic", not {field_model!r}'
+        )
+    a = np.clip(
+        np.ascontiguousarray(np.moveaxis(np.asarray(acq, float), pe_axis, -1)),
+        0.0,
+        None,
+    )
+    p = np.clip(
+        np.ascontiguousarray(np.moveaxis(np.asarray(pred, float), pe_axis, -1)),
+        0.0,
+        None,
+    )
+    n = a.shape[-1]
+    edges = np.arange(n + 1, dtype=np.float64) - 0.5
+    cdf = _S._cdf_batch(a.reshape(-1, n))
+    field = _register_low_order_field(
+        a, p, n, edges, field_model, p > 0.05 * p.max(), cdf=cdf
+    )
+    return field, cdf, a.shape
+
+
 def estimate_volume_eddy_field(acq, pred, pe_axis, *, field_model="linear"):
     """Estimate the eddy field along PE that brings a volume onto its prediction.
 
@@ -465,29 +493,12 @@ def estimate_volume_eddy_field(acq, pred, pe_axis, *, field_model="linear"):
     field : ndarray
         Displacement along PE in voxels, with the PE axis last.
     """
-    if field_model not in ("linear", "quadratic"):
-        raise ValueError(
-            f'field_model must be "linear" or "quadratic", not {field_model!r}'
-        )
-    a = np.clip(
-        np.ascontiguousarray(np.moveaxis(np.asarray(acq, float), pe_axis, -1)),
-        0.0,
-        None,
+    field, cdf, a_shape = _fit_volume_eddy_field(
+        acq, pred, pe_axis, field_model=field_model
     )
-    p = np.clip(
-        np.ascontiguousarray(np.moveaxis(np.asarray(pred, float), pe_axis, -1)),
-        0.0,
-        None,
-    )
-    n = a.shape[-1]
-    edges = np.arange(n + 1, dtype=np.float64) - 0.5
-    # One CDF of the acquired lines serves the fit and the final resampling.
-    cdf = _S._cdf_batch(a.reshape(-1, n))
-    field = _register_low_order_field(
-        a, p, n, edges, field_model, p > 0.05 * p.max(), cdf=cdf
-    )
+    n = a_shape[-1]
     c_lines = _pullback(cdf, field.reshape(-1, n))
-    corrected = np.moveaxis(c_lines.reshape(a.shape), -1, pe_axis)
+    corrected = np.moveaxis(c_lines.reshape(a_shape), -1, pe_axis)
     out_dtype = np.asarray(acq).dtype
     if np.issubdtype(out_dtype, np.integer):
         lim = np.iinfo(out_dtype)
@@ -624,21 +635,26 @@ def _context_fields(c):
     return f
 
 
-def _joint_resample(raw_vol, susc, susc_grad, A, pe_axis):
-    """Correct a raw volume for motion and susceptibility in one trilinear
+def _joint_resample(raw_vol, susc, susc_grad, A, pe_axis, eddy=None, eddy_grad=None):
+    """Correct a raw volume for eddy, motion, and susceptibility in one trilinear
     interpolation.
 
-    Each voxel x of the output grid is moved by the motion ``A`` (voxel space) to x1,
-    then along PE by the susceptibility field at x1. The raw volume is sampled there and
-    multiplied by |1 + d(field)/d(pe)| at x1; samples outside the volume take its edge
-    values. ``A`` None means no motion; the field and its gradient are then used as
-    stored, without interpolating them. ``susc`` and ``susc_grad`` (the field's PE
-    gradient, the same for every volume): C-contiguous float64."""
+    Each voxel x of the output grid is moved along PE by ``eddy`` (if given) to x',
+    then by the motion ``A`` (voxel space) to x1, then along PE by the susceptibility
+    field at x1. The raw volume is sampled there and multiplied by
+    ``|1 + d(susc)/d(pe)|`` at x1 (and ``|1 + d(eddy)/d(pe)|`` at x if ``eddy_grad``
+    is given); samples outside the volume take its edge values. ``A`` None means no
+    motion; when ``eddy`` is also None, the field and its gradient are used as
+    stored, without interpolating them. All array arguments: C-contiguous float64."""
     raw_vol = np.ascontiguousarray(raw_vol, dtype=np.float64)
     out = np.empty(raw_vol.shape)
     if A is not None:
         A = np.ascontiguousarray(A, dtype=np.float64)
-    joint_resample(raw_vol, susc, susc_grad, A, pe_axis, out)
+    if eddy is not None:
+        eddy = np.ascontiguousarray(eddy, dtype=np.float64)
+    if eddy_grad is not None:
+        eddy_grad = np.ascontiguousarray(eddy_grad, dtype=np.float64)
+    joint_resample(raw_vol, susc, susc_grad, A, pe_axis, out, eddy, eddy_grad)
     return out
 
 
@@ -750,9 +766,14 @@ def _correct_volume(c, raw_v, pred_v, sc0_d):
     else:
         A_vox = None  # identity
         R = np.eye(3)
-    sc = _joint_resample(raw_v, susc, grad, A_vox, pe)  # rigid+susceptibility
-    corrected_v, eddy_field = estimate_volume_eddy_field(
+    sc = _joint_resample(raw_v, susc, grad, A_vox, pe)  # rigid+susceptibility for eddy fit
+    eddy_field, _, _ = _fit_volume_eddy_field(
         sc, pred_v, pe, field_model=c["field_model"]
+    )
+    eddy_vol = np.ascontiguousarray(np.moveaxis(eddy_field, -1, pe))
+    eddy_grad = np.ascontiguousarray(np.gradient(eddy_vol, axis=pe, edge_order=2))
+    corrected_v = _joint_resample(
+        raw_v, susc, grad, A_vox, pe, eddy=eddy_vol, eddy_grad=eddy_grad
     )
     return corrected_v, R, float(np.abs(eddy_field).mean())
 

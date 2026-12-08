@@ -82,6 +82,39 @@ def test_joint_resample_matches_separate_interpolations():
         assert_allclose(out.reshape(-1), expected, rtol=1e-12, atol=1e-12)
 
 
+def test_joint_resample_composed_eddy_motion_susceptibility():
+    # single-pass eddy + rigid motion + susceptibility matches exact chain-rule reference
+    rng = np.random.default_rng(11)
+    shape = (14, 16, 12)
+    vol = _blob(shape, seed=9)
+    A = np.eye(4)
+    A[:3, :3] += rng.normal(0, 0.02, (3, 3))
+    A[:3, 3] = [0.5, -1.2, 0.8]
+    for pe in range(3):
+        field = gaussian_filter(rng.normal(0, 6, shape), 2.0)
+        grad = np.ascontiguousarray(np.gradient(field, axis=pe))
+        eddy = gaussian_filter(rng.normal(0, 2, shape), 2.5)
+        eddy_grad = np.ascontiguousarray(np.gradient(eddy, axis=pe, edge_order=2))
+
+        for motion in (A, None):
+            x = np.indices(shape, dtype=np.float64).reshape(3, -1)
+            x[pe] += eddy.reshape(-1)
+            if motion is not None:
+                x = motion[:3, :3] @ x + motion[:3, 3:4]
+            f_at = map_coordinates(field, x, order=1, mode="nearest")
+            g_at = map_coordinates(grad, x, order=1, mode="nearest")
+            x[pe] += f_at
+            expected = (
+                map_coordinates(vol, x, order=1, mode="nearest")
+                * np.abs(1.0 + g_at)
+                * np.abs(1.0 + eddy_grad.reshape(-1))
+            )
+            out = sucor_eddy._joint_resample(
+                vol, field, grad, motion, pe, eddy=eddy, eddy_grad=eddy_grad
+            )
+            assert_allclose(out.reshape(-1), expected, rtol=1e-10, atol=1e-10)
+
+
 def test_pullback():
     rng = np.random.default_rng(4)
     lines = rng.random((30, 17)) + 0.1
