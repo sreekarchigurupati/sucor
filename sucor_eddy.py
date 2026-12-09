@@ -25,6 +25,7 @@ acquisition, and ``eddy_correct_series`` one series given its field.
 import contextlib
 import os
 import sys
+import threading
 
 import numpy as np
 
@@ -182,9 +183,26 @@ def _gp_leave_one_out(S, bvals, bvecs, *, max_fit_voxels=4000, rng_seed=0):
     loo = Kinv @ Sc  # alpha, (N, n_vox)
     loo /= diag
     np.subtract(Sc, loo, out=loo)  # LOO residual prediction (centred)
+    Sc *= Kinv.sum(axis=1, keepdims=True) / (diag * max(N - 1, 1))
+    loo -= Sc  # take predicted volume out of the mean
     del Sc
     loo += mu  # add the per-voxel mean back
     return loo, hyper
+
+
+def _bvec_rotation(A_vox, affine):
+    """Rotation taking a raw volume's b-vector to the corrected volume's frame."""
+    from scipy.linalg import polar
+
+    lin = np.asarray(affine, dtype=np.float64)[:3, :3]
+    size = np.linalg.norm(lin, axis=0)
+    R, _ = polar(np.asarray(A_vox)[:3, :3] * size[:, None] / size[None, :])
+    if np.linalg.det(R) < 0:  # guard against reflection
+        R[:, 0] *= -1.0
+    if np.linalg.det(lin) > 0:
+        flip = np.array([-1.0, 1.0, 1.0])
+        R = R * flip[:, None] * flip[None, :]
+    return R.T
 
 
 # ============================================================================
@@ -518,6 +536,8 @@ _VOL_CTX = {}
 # series, corrected (X, Y, Z, N); pred, sc0_d (N, ...), volume first so that a
 # worker reads its volume from one block of memory.
 _POOL = {}
+# Forked workers inherit ``_POOL``, so one multi-process call fills it at a time.
+_POOL_LOCK = threading.Lock()
 
 # The shared-memory blocks a spawned worker has attached to, kept open for as
 # long as the worker uses the arrays in ``_POOL``.
@@ -668,6 +688,20 @@ def _downsample(vol):
     return zoom(vol, 1.0 / _RIGID_DS, order=1)
 
 
+def _downsampled_shape(shape):
+    """Shape of ``_downsample`` of a volume of ``shape``."""
+    return tuple(int(round(s * (1.0 / _RIGID_DS))) for s in shape)
+
+
+def _downsampled_affine(affine, shape):
+    """Voxel-to-world affine of ``_downsample`` of a volume of ``shape``."""
+    coarse = np.array(_downsampled_shape(shape), dtype=np.float64)
+    ratio = (np.array(shape, dtype=np.float64) - 1) / np.maximum(coarse - 1, 1)
+    out = np.array(affine, dtype=np.float64)
+    out[:3, :3] = out[:3, :3] * ratio
+    return out
+
+
 # (Gaussian sigma in voxels, subsampling) of each level of the rigid registration
 _RIGID_LEVELS = ((1.5, 2), (0.0, 1))
 
@@ -726,15 +760,14 @@ def _register_rigid(moving, static, affine, pe_axis, *, max_iter=20, tol=1e-3):
     return A
 
 
-def _correct_volume_susceptibility_only(v):
-    """Correct raw volume v for susceptibility only (no motion, no eddy field). The
+def _correct_volume_susceptibility_only(v, *, sh=_POOL, ctx=_VOL_CTX):
+    """Correct raw volume v for susceptibility only (with optional prealign). The
     result does not change between iterations, so it is computed once: it is the first
     ``corrected`` volume, and its downsampled copy is the image that the rigid
-    registration moves in every iteration. Reads and writes _POOL."""
-    sh = _POOL
-    susc, grad = _context_fields(_VOL_CTX)
+    registration moves in every iteration."""
+    susc, grad = _context_fields(ctx)
     raw_v = sh["series"][..., v].astype(np.float64)
-    s0 = _joint_resample(raw_v, susc, grad, None, _VOL_CTX["pe_axis"])
+    s0 = _joint_resample(raw_v, susc, grad, ctx.get("prealign"), ctx["pe_axis"])
     sh["corrected"][..., v] = s0  # cast to float32 on assignment
     if sh["sc0_d"] is not None:
         sh["sc0_d"][v] = _downsample(s0)
@@ -745,27 +778,26 @@ def _correct_volume(c, raw_v, pred_v, sc0_d):
     """Rigid motion + eddy PE field of one volume against its GP prediction.
     ``sc0_d``: the downsampled susceptibility-only volume, or None to compute it.
     Returns (corrected volume (float64), rotation, mean |eddy field|)."""
-    pe, affine = c["pe_axis"], c["affine"]
+    pe, affine, prealign = c["pe_axis"], c["affine"], c.get("prealign")
     susc, grad = _context_fields(c)
     raw_v = raw_v.astype(np.float64)
     if c["do_rigid"]:
         if sc0_d is None:
-            sc0_d = _downsample(_joint_resample(raw_v, susc, grad, None, pe))
+            sc0_d = _downsample(_joint_resample(raw_v, susc, grad, prealign, pe))
         # The head motion is one rigid transform in world space, so it is estimated on
         # volumes downsampled by ``_RIGID_DS`` (about 8 times fewer voxels) and applied
         # at full resolution.
-        aff_d = affine.copy()
-        aff_d[:3, :3] = affine[:3, :3] * _RIGID_DS  # coarser voxels
+        aff_d = _downsampled_affine(affine, raw_v.shape)
         try:
             A_world = _register_rigid(sc0_d, _downsample(pred_v), aff_d, pe)
             A_vox = np.linalg.inv(affine) @ A_world @ affine  # world->full-res voxel
         except np.linalg.LinAlgError:  # nothing to fit, such as an empty prediction
             A_vox = np.eye(4)
-        rigid, _ = _decompose_affine(A_vox, pe)
-        R = rigid[:3, :3].copy()
+        if prealign is not None:
+            A_vox = prealign @ A_vox
     else:
-        A_vox = None  # identity
-        R = np.eye(3)
+        A_vox = prealign  # None: identity
+    R = np.eye(3) if A_vox is None else _bvec_rotation(A_vox, affine)
     sc = _joint_resample(raw_v, susc, grad, A_vox, pe)  # rigid+susceptibility for eddy fit
     eddy_field, _, _ = _fit_volume_eddy_field(
         sc, pred_v, pe, field_model=c["field_model"]
@@ -778,13 +810,11 @@ def _correct_volume(c, raw_v, pred_v, sc0_d):
     return corrected_v, R, float(np.abs(eddy_field).mean())
 
 
-def _correct_volume_in_worker(v):
-    """Correct volume ``v`` for ``eddy_correct_series`` (``_correct_volume``).
-    The arrays come from ``_POOL`` and the corrected volume is written there."""
-    sh = _POOL
+def _correct_volume_in_worker(v, *, sh=_POOL, ctx=_VOL_CTX):
+    """Correct volume ``v`` for ``eddy_correct_series`` (``_correct_volume``)."""
     sc0_d = None if sh["sc0_d"] is None else sh["sc0_d"][v]
     corrected_v, R, mean_u = _correct_volume(
-        _VOL_CTX, sh["series"][..., v], sh["pred"][v], sc0_d
+        ctx, sh["series"][..., v], sh["pred"][v], sc0_d
     )
     sh["corrected"][..., v] = corrected_v  # cast to float32 on assignment
     return v, R, mean_u
@@ -805,6 +835,7 @@ def eddy_correct_series(
     b0_thresh=50.0,
     verbose=True,
     field_model="linear",
+    prealign=None,
 ):
     """Eddy-current and motion correction of one diffusion series.
 
@@ -875,11 +906,15 @@ def eddy_correct_series(
         bvecs = bvecs.T
     if affine is None:  # only the voxel sizes matter to the registration
         affine = np.eye(4) if voxel_sizes is None else np.diag([float(v) for v in voxel_sizes] + [1.0])
+    if n_iter < 1:
+        raise ValueError(f"n_iter must be at least 1, not {n_iter!r}")
     if field_model not in ("linear", "quadratic"):
         raise ValueError(
             f'field_model must be "linear" or "quadratic", not {field_model!r}'
         )
     susc = np.ascontiguousarray(susc_field, dtype=np.float64)
+    if prealign is not None:
+        prealign = np.ascontiguousarray(prealign, dtype=np.float64)
 
     if n_workers is None:
         n_workers = _S.cpu_budget()
@@ -890,6 +925,7 @@ def eddy_correct_series(
         "pe_axis": pe_axis,
         "susc_field": susc,
         "affine": affine,
+        "prealign": prealign,
         "do_rigid": do_rigid,
         "field_model": field_model,
     }
@@ -902,14 +938,14 @@ def eddy_correct_series(
     if field_model == "quadratic":
         _poly_basis_edges(sh_last, field_model)
 
-    d_shape = tuple(
-        int(round(s * (1.0 / _RIGID_DS))) for s in (X, Y, Z)
-    )  # scipy zoom's
+    d_shape = _downsampled_shape((X, Y, Z))
     blocks = _SharedBlocks(named=not use_fork)
     sc0_d = None
     spec = None
     timing = info["timing"] = {"init": 0.0, "gp": [], "volumes": []}
     ex = None
+    if n_workers > 1:
+        _POOL_LOCK.acquire()
     try:
         if n_workers > 1:
             corrected = blocks.new("corrected", series.shape, np.float32)
@@ -925,8 +961,8 @@ def eddy_correct_series(
             pred = np.zeros((N, X, Y, Z), dtype=np.float64)
             if do_rigid:
                 sc0_d = np.empty((N,) + d_shape, dtype=np.float64)
-        _POOL.clear()
-        _POOL.update(series=series, corrected=corrected, pred=pred, sc0_d=sc0_d)
+        state = _POOL if n_workers > 1 else {}
+        state.update(series=series, corrected=corrected, pred=pred, sc0_d=sc0_d)
         t0 = time.time()
         if n_workers > 1:
             ex = ProcessPoolExecutor(
@@ -936,9 +972,7 @@ def eddy_correct_series(
                 initargs=(ctx, spec),
             )
 
-        # First pass: correct every volume for susceptibility only (no motion, no eddy
-        # field). Its downsampled copy is the image that the rigid registration moves in
-        # every iteration.
+        # First pass: correct every volume for susceptibility only (plus prealign).
         def progress(volumes, description):
             """``volumes`` behind a bar that counts them, if ``verbose`` and tqdm is installed."""
             if not verbose:
@@ -955,9 +989,8 @@ def eddy_correct_series(
             )
             list(progress(first_pass, "Susceptibility"))
         else:
-            _set_context(ctx)
             for v in progress(range(N), "Susceptibility"):
-                _correct_volume_susceptibility_only(v)
+                _correct_volume_susceptibility_only(v, sh=state, ctx=ctx)
         if mask is None:
             b0 = corrected[..., np.asarray(bvals) < b0_thresh]
             ref = b0.mean(-1) if b0.size else corrected.mean(-1)
@@ -969,7 +1002,7 @@ def eddy_correct_series(
         for it in range(n_iter):
             t0 = time.time()
             loo, hyper = _gp_leave_one_out(
-                _masked_signal(corrected, midx), bvals, bvecs
+                _masked_signal(corrected, midx), bvals, bvecs_rot
             )
             for v in range(N):  # zero outside the mask from the start
                 pred[v].reshape(-1)[midx] = loo[v]
@@ -981,12 +1014,10 @@ def eddy_correct_series(
                 results = ex.map(_correct_volume_in_worker, range(N), chunksize=1)
                 res = list(progress(results, round_name))
             else:
-                # one BLAS thread per volume, as in the workers; the caller's setting is
-                # restored
                 volumes = progress(range(N), round_name)
                 res = _S._blas_single_thread(
                     lambda volumes=volumes: [
-                        _correct_volume_in_worker(v) for v in volumes
+                        _correct_volume_in_worker(v, sh=state, ctx=ctx) for v in volumes
                     ]
                 )()
             upd = 0.0
@@ -1009,9 +1040,12 @@ def eddy_correct_series(
     finally:
         if ex is not None:
             ex.shutdown()
-        _POOL.clear()
         _CACHE.clear()
-        pred = sc0_d = None  # let go of the shared memory before freeing it
+        pred = sc0_d = state = None  # let go of the shared memory before freeing it
+        if n_workers > 1:
+            _POOL.clear()
+            _VOL_CTX.clear()
+            _POOL_LOCK.release()
         blocks.release()
     info["hyper"] = hyper
     return corrected, bvecs_rot, info
@@ -1109,21 +1143,12 @@ def eddy_correct_pair(
     """
     plus_full, minus_full = np.asarray(data_plus), np.asarray(data_minus)
     voxel_size = _S._float_voxel_sizes(voxel_sizes)
-    minus_series = minus_full
+    field_minus, prealign = np.asarray(field), None
     if minus_affine is not None:
         A = np.asarray(minus_affine, dtype=np.float64)
-        minus_series = np.empty(
-            plus_full.shape[:3] + minus_full.shape[3:], dtype=np.float32
-        )
-
-        def move(k):
-            minus_series[..., k] = _S._apply_world_affine(
-                minus_full[..., k], A, plus_full.shape[:3], voxel_size
-            )
-
-        # one volume per thread: the resampling releases the GIL
-        with _S._threads(n_workers):
-            list(_S._pool()[0].map(move, range(minus_full.shape[-1])))
+        prealign = _S._voxel_affine(A, voxel_size)
+        field_minus = _S._field_in_moving_frame(field_minus, A, voxel_size)
+        field_minus, _ = _S._remove_folds(field_minus, pe_axis)
     kw = {
         "affine": affine,
         "n_iter": n_iter,
@@ -1137,8 +1162,15 @@ def eddy_correct_pair(
         plus_full, bvals_plus, bvecs_plus, field, pe_axis, voxel_size, **kw
     )
     if verbose:
-        print(f"PE- series, {minus_series.shape[-1]} volumes")
+        print(f"PE- series, {minus_full.shape[-1]} volumes")
     minus_ec, rot_minus, _ = eddy_correct_series(
-        minus_series, bvals_minus, bvecs_minus, -np.asarray(field), pe_axis, voxel_size, **kw
+        minus_full,
+        bvals_minus,
+        bvecs_minus,
+        -np.asarray(field_minus),
+        pe_axis,
+        voxel_size,
+        prealign=prealign,
+        **kw,
     )
     return plus_ec, minus_ec, rot_plus, rot_minus

@@ -80,7 +80,7 @@ def test_eddy_iters_is_passed_through(cli_inputs, monkeypatch):
     assert all(kw["n_iter"] == 3 for _, kw in calls["eddy"])
 
 
-def test_pair_moves_the_minus_series_into_the_plus_frame(monkeypatch):
+def test_pair_passes_minus_series_raw_with_prealign_for_single_interpolation(monkeypatch):
     rng = np.random.default_rng(1)
     vox = [1.25, 1.25, 1.25]
     plus = rng.random((*SHAPE, 3)).astype(np.float32)
@@ -88,18 +88,63 @@ def test_pair_moves_the_minus_series_into_the_plus_frame(monkeypatch):
     A = np.eye(4)
     A[1, 3] = 1.7                                         # 1.7 mm cross-PE translation
     seen = []
-    monkeypatch.setattr(sucor_eddy, "eddy_correct_series",
-                        lambda s, *a, **kw: (seen.append(s) or (s, np.zeros((3, 3)), {})))
+    monkeypatch.setattr(
+        sucor_eddy,
+        "eddy_correct_series",
+        lambda s, *a, **kw: (seen.append((s, kw.get("prealign"))) or (s, np.zeros((3, 3)), {})),
+    )
     args = (plus, minus, BVALS[:3], BVECS[:, :3], BVALS[:3], BVECS[:, :3], np.zeros(SHAPE), 0, vox,
             np.eye(4))
     sucor_eddy.eddy_correct_pair(*args, minus_affine=A.tolist())
-    assert seen[0] is plus
-    for k in range(3):
-        expect = sucor._apply_world_affine(minus[..., k].astype(np.float64), A, SHAPE, vox)
-        np.testing.assert_allclose(seen[1][..., k], expect.astype(np.float32))
+    assert seen[0][0] is plus and seen[0][1] is None
+    assert seen[1][0] is minus                            # raw PE- series: interpolated only once
+    np.testing.assert_allclose(seen[1][1], sucor._voxel_affine(A, vox))
     seen.clear()
     sucor_eddy.eddy_correct_pair(*args, minus_affine=None)
-    assert seen[1] is minus                                  # no motion: series as acquired
+    assert seen[1][0] is minus and seen[1][1] is None
+
+
+def test_cli_grid_check_int16_promotion_and_header_preservation(tmp_path, monkeypatch):
+    rng = np.random.default_rng(7)
+    aff = np.diag([2.0, 2.0, 2.0, 1.0])
+    for name in ("plus.nii.gz", "minus.nii.gz"):
+        img = nib.Nifti1Image(rng.integers(0, 30000, (*SHAPE, 2), dtype=np.int16), aff)
+        img.header.set_zooms((2.0, 2.0, 2.0, 2.4))
+        img.to_filename(tmp_path / name)
+    seen_dtypes = []
+
+    def fake_sucor(plus, minus, **kw):
+        seen_dtypes.extend([plus.dtype, minus.dtype])
+        return (
+            plus.astype(np.float32) + 0.25,
+            minus.astype(np.float32) + 0.25,
+            np.zeros(SHAPE, np.float32),
+            np.ones(SHAPE, np.float32),
+        )
+
+    monkeypatch.setattr(sucor, "sucor", fake_sucor)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["sucor", "--plus", str(tmp_path / "plus.nii.gz"), "--minus", str(tmp_path / "minus.nii.gz"),
+         "--out-dir", str(tmp_path / "out"), "--pe-axis", "0"],
+    )
+    sucor.main()
+    assert all(np.issubdtype(dt, np.floating) for dt in seen_dtypes)
+    out_img = nib.load(tmp_path / "out" / "plus_corrected.nii.gz")
+    assert out_img.header.get_zooms()[3] == pytest.approx(2.4)
+    assert np.any(out_img.get_fdata() != np.rint(out_img.get_fdata()))
+
+    # Shifted grid (> 0.1 mm) is refused
+    shifted_aff = aff.copy()
+    shifted_aff[0, 3] += 10.0
+    nib.Nifti1Image(np.zeros((*SHAPE, 2), np.float32), shifted_aff).to_filename(tmp_path / "shifted.nii.gz")
+    monkeypatch.setattr(
+        sys, "argv",
+        ["sucor", "--plus", str(tmp_path / "plus.nii.gz"), "--minus", str(tmp_path / "shifted.nii.gz"),
+         "--out-dir", str(tmp_path / "out2"), "--pe-axis", "0"],
+    )
+    with pytest.raises(SystemExit):
+        sucor.main()
 
 
 def test_without_eddy_every_volume_of_both_series_is_corrected(cli_inputs, monkeypatch):

@@ -2610,11 +2610,17 @@ def sucor(img_plus, img_minus, pe_axis=0, *, voxel_sizes=None, device="cpu", ver
               f"PE-: {nv[1]} vol{'s' if nv[1] != 1 else ''}) …")
     t0 = time.time()
     apply_kw = {"resample": resample, "jacobian_modulation": jacobian_modulation}
-    if use_override or field_minus is field:
+    if field_minus is field:
         corrected_plus, corrected_minus = _apply_field_to_4d(tgt_plus, tgt_minus, field, pe, **apply_kw)
     else:
-        corrected_plus, _ = _apply_field_to_4d(tgt_plus, None, field, pe, **apply_kw)
-        _, corrected_minus = _apply_field_to_4d(None, tgt_minus, field_minus, pe, **apply_kw)
+        corrected_plus, _ = (
+            _apply_field_to_4d(tgt_plus, None, field, pe, **apply_kw)
+            if tgt_plus is not None else (None, None)
+        )
+        _, corrected_minus = (
+            _apply_field_to_4d(None, tgt_minus, field_minus, pe, **apply_kw)
+            if tgt_minus is not None else (None, None)
+        )
     jacobian_pe_last = compute_jacobian_map(field)
     if verbose:
         n_fold = int((jacobian_pe_last <= 0).sum())
@@ -3200,17 +3206,44 @@ def main():
 
     import nibabel as nib
 
+    def _check_same_grid(img, other, *, tol_mm=0.1):
+        for im in (img, other):
+            unit = im.header.get_xyzt_units()[0]
+            if unit not in ("mm", "unknown"):
+                raise ValueError(f"{im.get_filename()} declares {unit}; give mm.")
+        shape = img.shape[:3]
+        if other.shape[:3] != shape:
+            raise ValueError(
+                f"{other.get_filename()} has grid {other.shape[:3]}, "
+                f"{img.get_filename()} has {shape}."
+            )
+        corners = np.array(np.meshgrid(*[(0, n - 1) for n in shape])).reshape(3, -1).T
+        gap = np.linalg.norm(
+            nib.affines.apply_affine(img.affine - other.affine, corners), axis=1
+        ).max()
+        if gap > tol_mm:
+            raise ValueError(
+                f"{other.get_filename()} and {img.get_filename()} differ in position "
+                f"by up to {gap:.2f} mm; resample them to one grid first."
+            )
+
     def load_full(p):
         img = nib.load(p)
-        return np.asanyarray(img.dataobj), img.affine
+        return np.asanyarray(img.dataobj), img.affine, img
 
     def load_3d(p):
-        d, a = load_full(p)
-        return (d[..., 0] if d.ndim == 4 else d).astype(np.float64), a
+        d, a, img = load_full(p)
+        return (d[..., 0] if d.ndim == 4 else d).astype(np.float64), a, img
 
-    def save(name, data, affine):
-        nib.Nifti1Image(data.astype(np.float32), affine).to_filename(
-            os.path.join(args.out_dir, name))
+    def save(name, data, affine, *, header=None, dtype=np.float32):
+        arr = np.asarray(data, dtype=dtype)
+        if header is not None:
+            hdr = header.copy()
+            hdr.set_data_dtype(dtype)
+            img_out = nib.Nifti1Image(arr, affine, hdr)
+        else:
+            img_out = nib.Nifti1Image(arr, affine)
+        img_out.to_filename(os.path.join(args.out_dir, name))
 
     try:
         stems = _output_stems(args.plus, args.minus, args.bold if args.mode == "fmri" else None,
@@ -3222,16 +3255,26 @@ def main():
     # dmri: every volume of both inputs is corrected; the field comes from their first volumes.
     # fmri: only the first volume of each fieldmap is needed.
     load_pair = load_full if args.mode == "dmri" else load_3d
-    plus, plus_aff = load_pair(args.plus)
-    minus, minus_aff = load_pair(args.minus)
+    plus, plus_aff, plus_img = load_pair(args.plus)
+    minus, minus_aff, minus_img = load_pair(args.minus)
+    try:
+        _check_same_grid(plus_img, minus_img)
+    except ValueError as e:
+        ap.error(str(e))
     vox = list(np.sqrt((plus_aff[:3, :3] ** 2).sum(axis=0)))
 
     # fmri mode: the field of the fieldmap pair is applied to the BOLD series
     apply_plus = apply_minus = None
+    bold = bold_aff = bold_img = None
     if args.mode == "fmri":
-        bold, bold_aff = load_full(args.bold)
-        apply_plus = bold if args.bold_pe == "plus" else None
-        apply_minus = bold if args.bold_pe == "minus" else None
+        bold, bold_aff, bold_img = load_full(args.bold)
+        try:
+            _check_same_grid(plus_img, bold_img)
+        except ValueError as e:
+            ap.error(str(e))
+        bold_f = np.asarray(bold, dtype=np.result_type(bold, np.float32))
+        apply_plus = bold_f if args.bold_pe == "plus" else None
+        apply_minus = bold_f if args.bold_pe == "minus" else None
 
     eddy = args.eddy and args.mode == "dmri"
     if eddy:
@@ -3241,6 +3284,10 @@ def main():
         bvals_minus, bvecs_minus = np.loadtxt(args.bvals_minus), np.loadtxt(args.bvecs_minus)
         # the evaluated method estimates the field from each image's mean b0
         plus, minus = sucor_eddy.mean_b0_pair(plus_full, minus_full, bvals_plus, bvals_minus)
+    elif args.mode == "dmri":
+        # Avoid rounding/clamping full-range int16 scanner data inside sucor()
+        plus = np.asarray(plus, dtype=np.result_type(plus, np.float32))
+        minus = np.asarray(minus, dtype=np.result_type(minus, np.float32))
 
     info = {}
     c_plus, c_minus, field, jacobian = sucor(
@@ -3260,7 +3307,7 @@ def main():
         info_out=info,
     )
 
-    def _save_uncertainty(c_p_arg, c_m_arg):
+    def _save_uncertainty(c_p_arg, c_m_arg, *, applied_field=None):
         if not (args.observability or args.uncertainty >= 2):
             return
         unc = estimate_uncertainty(
@@ -3282,19 +3329,32 @@ def main():
             field_scale=field_scale,
             device=args.device,
         )
+        if applied_field is not None:
+            unc["compression"] = field_compression(applied_field, pe_axis=args.pe_axis)
+            unc["pileup_mask"] = unc["compression"] >= args.pileup_threshold
         save(f"{stems['pair']}_compression.nii.gz", unc["compression"], plus_aff)
-        nib.Nifti1Image(unc["pileup_mask"].astype(np.uint8), plus_aff).to_filename(
-            os.path.join(args.out_dir, f"{stems['pair']}_pileup_mask.nii.gz"))
+        save(f"{stems['pair']}_pileup_mask.nii.gz", unc["pileup_mask"], plus_aff, dtype=np.uint8)
         save(f"{stems['pair']}_misfit.nii.gz", unc["misfit"], plus_aff)
         if unc["field_sd"] is not None:
             save(f"{stems['pair']}_field_sd.nii.gz", unc["field_sd"], plus_aff)
 
     if args.mode == "fmri":
-        save(f"{stems['bold']}_corrected.nii.gz",
-             c_plus if args.bold_pe == "plus" else c_minus, bold_aff)
-        save(f"{stems['pair']}_field.nii.gz", field, plus_aff)
-        save(f"{stems['pair']}_jacobian.nii.gz", jacobian, plus_aff)
-        _save_uncertainty(None, None)
+        minus_bold = args.bold_pe == "minus"
+        saved_field = info.get("field_minus", field) if minus_bold else field
+        if minus_bold:
+            fm_pe_last = np.moveaxis(np.asarray(saved_field, dtype=np.float64), args.pe_axis, -1)
+            saved_jac = 2.0 - np.moveaxis(compute_jacobian_map(fm_pe_last), -1, args.pe_axis)
+        else:
+            saved_jac = jacobian
+        save(
+            f"{stems['bold']}_corrected.nii.gz",
+            c_plus if args.bold_pe == "plus" else c_minus,
+            bold_aff,
+            header=bold_img.header,
+        )
+        save(f"{stems['pair']}_field.nii.gz", saved_field, plus_aff)
+        save(f"{stems['pair']}_jacobian.nii.gz", saved_jac, plus_aff)
+        _save_uncertainty(None, None, applied_field=saved_field)
         print(f"Saved to {args.out_dir}/")
         return
 
@@ -3303,14 +3363,17 @@ def main():
             plus_full, minus_full, bvals_plus, bvecs_plus, bvals_minus, bvecs_minus, field,
             args.pe_axis, vox, plus_aff, minus_affine=info.get("minus_affine"),
             n_iter=args.eddy_iters)
-        save(f"{stems['plus']}_eddy_corrected.nii.gz", plus_ec, plus_aff)
-        save(f"{stems['minus']}_eddy_corrected.nii.gz", minus_ec, plus_aff)
+        save(f"{stems['plus']}_eddy_corrected.nii.gz", plus_ec, plus_aff, header=plus_img.header)
+        hdr_minus = minus_img.header.copy()
+        hdr_minus.set_qform(*plus_img.header.get_qform(coded=True))
+        hdr_minus.set_sform(*plus_img.header.get_sform(coded=True))
+        save(f"{stems['minus']}_eddy_corrected.nii.gz", minus_ec, plus_aff, header=hdr_minus)
         np.savetxt(os.path.join(args.out_dir, f"{stems['plus']}_eddy_rotated_bvecs"), bvecs_lr_rot)
         np.savetxt(os.path.join(args.out_dir, f"{stems['minus']}_eddy_rotated_bvecs"), bvecs_minus_rot)
 
     # the corrected PE- image stays on the grid of its own acquisition (see sucor())
-    save(f"{stems['plus']}_corrected.nii.gz", c_plus, plus_aff)
-    save(f"{stems['minus']}_corrected.nii.gz", c_minus, minus_aff)
+    save(f"{stems['plus']}_corrected.nii.gz", c_plus, plus_aff, header=plus_img.header)
+    save(f"{stems['minus']}_corrected.nii.gz", c_minus, minus_aff, header=minus_img.header)
     save(f"{stems['pair']}_field.nii.gz", field, plus_aff)
     save(f"{stems['pair']}_jacobian.nii.gz", jacobian, plus_aff)
     _save_uncertainty(c_plus, c_minus)

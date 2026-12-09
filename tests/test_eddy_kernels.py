@@ -126,9 +126,10 @@ def test_pullback():
     assert_allclose(out[:, :-1], lines[:, 1:], atol=1e-12)
     assert_allclose(out[:, -1], 0.0, atol=1e-12)
     # a field that keeps the line's ends in place conserves each line's sum
+    # (an end edge moves with the interior edge next to it)
     u = gaussian_filter(rng.normal(0, 2.0, lines.shape), (0, 2.0))
-    u[:, [0, -1]] = 0.0
-    u[:, 1:-1] *= 0.3  # monotonic mapping
+    u[:, [0, 1, -2, -1]] = 0.0
+    u[:, 2:-2] *= 0.3  # monotonic mapping
     out = sucor_eddy._pullback(cdf, u)
     assert_allclose(out.sum(1), lines.sum(1), rtol=1e-12)
     # a subset of the lines

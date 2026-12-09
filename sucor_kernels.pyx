@@ -10,6 +10,9 @@ The lines are independent and the kernels release the GIL, so the caller runs
 blocks of lines in threads; nothing a line computes depends on the blocks.
 Sums over lines are returned per line and added up by the caller, in a fixed
 order.
+
+The kernels index without bounds checks, so each one checks the shapes of its
+arguments first and raises ``ValueError`` if they do not fit.
 """
 
 from libc.math cimport fabs, floor
@@ -20,7 +23,14 @@ ctypedef fused real:
     double
 
 
-def cdf_lines(real[:, ::1] img, real[:, ::1] cdf):
+cdef int _require(bint ok, str what) except -1:
+    """Raise ``ValueError(what)`` unless ``ok``."""
+    if not ok:
+        raise ValueError(what)
+    return 0
+
+
+def cdf_lines(const real[:, ::1] img, real[:, ::1] cdf):
     """Cumulative sums of the non-negative part of each line.
 
     Parameters
@@ -34,6 +44,8 @@ def cdf_lines(real[:, ::1] img, real[:, ::1] cdf):
     cdef Py_ssize_t i, k, N = img.shape[0], n = img.shape[1]
     cdef double acc
     cdef real v
+    _require(cdf.shape[0] == N and cdf.shape[1] == n + 1,
+             "cdf must have shape (N, n + 1)")
     with nogil:
         for i in range(N):
             acc = 0
@@ -154,7 +166,7 @@ cdef inline double _line(const real* cdf_a, const real* cdf_b, const real* u,
     return ssd
 
 
-def ssd_grad(real[:, ::1] cdf_a, real[:, ::1] cdf_b, real[:, ::1] u,
+def ssd_grad(const real[:, ::1] cdf_a, const real[:, ::1] cdf_b, const real[:, ::1] u,
              real[:, ::1] g, double[::1] line_ssd, double den):
     """Squared differences of the two corrected images and their gradient.
 
@@ -177,7 +189,13 @@ def ssd_grad(real[:, ::1] cdf_a, real[:, ::1] cdf_b, real[:, ::1] u,
     """
     cdef Py_ssize_t i, N = u.shape[0], n = u.shape[1], m = n + 1
     cdef real g0 = <real> (1.0 / den)
-    cdef real* buf = <real*> malloc(5 * m * sizeof(real))
+    cdef real* buf
+    _require(n >= 1 and cdf_a.shape[0] == N and cdf_a.shape[1] == m
+             and cdf_b.shape[0] == N and cdf_b.shape[1] == m,
+             "the CDFs must have shape (N, n + 1)")
+    _require(g.shape[0] == N and g.shape[1] == n and line_ssd.shape[0] == N,
+             "g must have shape (N, n) and line_ssd (N,)")
+    buf = <real*> malloc(5 * m * sizeof(real))
     if buf == NULL:
         raise MemoryError()
     with nogil:
@@ -188,9 +206,11 @@ def ssd_grad(real[:, ::1] cdf_a, real[:, ::1] cdf_b, real[:, ::1] u,
     free(buf)
 
 
-def ssd_grad_motion(real[:, ::1] cdf_a, real[:, ::1] u, real[:, :, ::1] vol,
-                    double[:, ::1] rot, double[::1] shift,
-                    double[::1] spacing, double[::1] step, double[::1] origin,
+def ssd_grad_motion(const real[:, ::1] cdf_a, const real[:, ::1] u,
+                    const real[:, :, ::1] vol,
+                    const double[:, ::1] rot, const double[::1] shift,
+                    const double[::1] spacing, const double[::1] step,
+                    const double[::1] origin,
                     int pe, Py_ssize_t first, Py_ssize_t n_cross,
                     real[:, ::1] g, double[::1] line_ssd,
                     double[:, ::1] line_motion, double den):
@@ -246,20 +266,40 @@ def ssd_grad_motion(real[:, ::1] cdf_a, real[:, ::1] u, real[:, :, ::1] vol,
     cdef double x[3]
     cdef double j[3]
     cdef double t[3]
-    cdef real* buf = <real*> malloc((8 * m) * sizeof(real))
-    cdef Py_ssize_t* ilb = <Py_ssize_t*> malloc(m * sizeof(Py_ssize_t))
-    cdef double* xs = <double*> malloc((6 * n + m) * sizeof(double))
+    cdef real* buf
+    cdef Py_ssize_t* ilb
+    cdef double* xs
+    cdef real* b
+    cdef real* cdfb
+    cdef real* wb
+    cdef double* dj
+    cdef double* gcdf
+    cdef double* gm
+    _require(0 <= pe <= 2, "pe must be 0, 1 or 2")
+    _require(n >= 1 and n_cross >= 1 and first >= 0,
+             "n and n_cross must be at least 1, and first at least 0")
+    _require(cdf_a.shape[0] == N and cdf_a.shape[1] == m,
+             "cdf_a must have shape (N, n + 1)")
+    _require(g.shape[0] == N and g.shape[1] == n and line_ssd.shape[0] == N
+             and line_motion.shape[0] == N and line_motion.shape[1] == 12,
+             "g must have shape (N, n), line_ssd (N,) and line_motion (N, 12)")
+    _require(rot.shape[0] == 3 and rot.shape[1] == 3 and shift.shape[0] == 3
+             and spacing.shape[0] == 3 and step.shape[0] == 3
+             and origin.shape[0] == 3,
+             "rot must have shape (3, 3); shift, spacing, step and origin (3,)")
+    buf = <real*> malloc((8 * m) * sizeof(real))
+    ilb = <Py_ssize_t*> malloc(m * sizeof(Py_ssize_t))
+    xs = <double*> malloc((6 * n + m) * sizeof(double))
     if buf == NULL or ilb == NULL or xs == NULL:
         free(buf)
         free(ilb)
         free(xs)
         raise MemoryError()
-    cdef real* b = buf + 5 * m
-    cdef real* cdfb = buf + 6 * m
-    cdef real* wb = buf + 7 * m
-    cdef double* dj = xs + 3 * n
-    cdef double* gcdf = xs + 6 * n
-    cdef double* gm
+    b = buf + 5 * m
+    cdfb = buf + 6 * m
+    wb = buf + 7 * m
+    dj = xs + 3 * n
+    gcdf = xs + 6 * n
     with nogil:
         for i in range(N):
             c0 = (first + i) // n_cross
@@ -345,7 +385,7 @@ def ssd_grad_motion(real[:, ::1] cdf_a, real[:, ::1] u, real[:, :, ::1] vol,
     free(xs)
 
 
-def upsample_trilinear(real[:, :, ::1] f, real[:, :, ::1] out,
+def upsample_trilinear(const real[:, :, ::1] f, real[:, :, ::1] out,
                        Py_ssize_t first, Py_ssize_t n_planes):
     """Trilinear resampling of a volume onto a grid whose corner voxels are
     the input's corner voxels.
@@ -370,6 +410,9 @@ def upsample_trilinear(real[:, :, ::1] f, real[:, :, ::1] out,
     cdef real sy = <real> (Y - 1) / <real> (Q - 1) if Q > 1 else 0
     cdef real sz = <real> (Z - 1) / <real> (R - 1) if R > 1 else 0
     cdef real x, y, z, x1, y1, z1, x0, y0, z0
+    _require(first >= 0 and first + P <= n_planes,
+             "first and out.shape[0] must lie within n_planes")
+    _require(X >= 1 and Y >= 1 and Z >= 1, "f must not be empty")
     with nogil:
         for p in range(P):
             x = sx * (first + p)
@@ -398,7 +441,7 @@ def upsample_trilinear(real[:, :, ::1] f, real[:, :, ::1] out,
 
 
 # ----------------------------------------------------------------------------
-# Eddy-current correction (sucor_eddy.py), float64
+# Eddy-current correction (dipy.align.sucor_eddy), float64
 # ----------------------------------------------------------------------------
 
 
@@ -437,12 +480,12 @@ cdef inline double _sample_extended(const double* v, Py_ssize_t X, Py_ssize_t Y,
     return acc
 
 
-def joint_resample(double[:, :, ::1] raw, double[:, :, ::1] field,
-                   double[:, :, ::1] field_grad, double[:, ::1] motion,
+def joint_resample(const double[:, :, ::1] raw, const double[:, :, ::1] field,
+                   const double[:, :, ::1] field_grad, const double[:, ::1] motion,
                    int pe_axis, double[:, :, ::1] out,
-                   double[:, :, ::1] eddy=None,
-                   double[:, :, ::1] eddy_grad=None):
-    """Correct a raw volume for eddy, motion, and susceptibility in one
+                   const double[:, :, ::1] eddy=None,
+                   const double[:, :, ::1] eddy_grad=None):
+    """Correct a raw volume for eddy, motion and susceptibility in one
     trilinear interpolation.
 
     Each voxel x of the output is moved along PE by ``eddy`` (if given) to x',
@@ -474,11 +517,29 @@ def joint_resample(double[:, :, ::1] raw, double[:, :, ::1] field,
     cdef double m[12]
     cdef double x[3]
     cdef double f, g, e, jac, bx, by, bz, mpe0, mpe1, mpe2
-    cdef const double* pr = &raw[0, 0, 0]
-    cdef const double* pf = &field[0, 0, 0]
-    cdef const double* pg = &field_grad[0, 0, 0]
+    cdef const double* pr
+    cdef const double* pf
+    cdef const double* pg
     cdef const double* pe_ptr = NULL
     cdef const double* peg_ptr = NULL
+    _require(0 <= pe_axis <= 2, "pe_axis must be 0, 1 or 2")
+    _require(X >= 1 and Y >= 1 and Z >= 1, "raw must not be empty")
+    for i in range(3):
+        _require(field.shape[i] == raw.shape[i]
+                 and field_grad.shape[i] == raw.shape[i]
+                 and out.shape[i] == raw.shape[i],
+                 "raw, field, field_grad and out must have the same shape")
+        if has_eddy:
+            _require(eddy.shape[i] == raw.shape[i],
+                     "eddy must have the same shape as raw")
+        if has_eddy_grad:
+            _require(eddy_grad.shape[i] == raw.shape[i],
+                     "eddy_grad must have the same shape as raw")
+    _require(not moved or (motion.shape[0] == 4 and motion.shape[1] == 4),
+             "motion must have shape (4, 4)")
+    pr = &raw[0, 0, 0]
+    pf = &field[0, 0, 0]
+    pg = &field_grad[0, 0, 0]
     if has_eddy:
         pe_ptr = &eddy[0, 0, 0]
     if has_eddy_grad:
@@ -541,14 +602,17 @@ def joint_resample(double[:, :, ::1] raw, double[:, :, ::1] field,
                         )
 
 
-def pullback_field(double[:, ::1] cdf, double[:, ::1] u, Py_ssize_t[::1] rows,
+def pullback_field(const double[:, ::1] cdf, const double[:, ::1] u,
+                   const Py_ssize_t[::1] rows,
                    double[:, ::1] out):
     """Sum-conserving resampling of PE lines through a displacement field.
 
     Voxel ``k`` of a line covers ``[k - 0.5, k + 0.5]``. Each voxel edge is
-    moved by the displacement there (the mean of the two voxels it separates;
-    the two end edges take their voxel's), and the output voxel is the
-    integral of the line between its two moved edges.
+    moved by the displacement there, the mean of the two voxels it separates.
+    The two end edges take the displacement of the interior edge next to
+    them, as in ``sucor._edges_from_field`` (a line of one or two
+    voxels: that of their voxel). The output voxel is the integral of the
+    line between its two moved edges.
 
     Parameters
     ----------
@@ -564,16 +628,27 @@ def pullback_field(double[:, ::1] cdf, double[:, ::1] u, Py_ssize_t[::1] rows,
     cdef Py_ssize_t n = u.shape[1], R = out.shape[0]
     cdef Py_ssize_t r, i, e, k
     cdef bint subset = rows is not None
+    cdef bint interior = n > 2
     cdef double ue, me, kf, c, prev
+    _require(n >= 1 and cdf.shape[0] == u.shape[0] and cdf.shape[1] == n + 1,
+             "cdf must have shape (N, n + 1) for u of shape (N, n)")
+    _require(out.shape[1] == n, "out must have n columns")
+    if subset:
+        _require(rows.shape[0] == R, "out must have one row per entry of rows")
+        for r in range(R):
+            _require(0 <= rows[r] < u.shape[0], "rows has an index out of range")
+    else:
+        _require(R == u.shape[0], "out must have the shape of u")
     with nogil:
         for r in range(R):
             i = rows[r] if subset else r
             prev = 0
             for e in range(n + 1):
                 if e == 0:
-                    ue = u[i, 0]
+                    ue = 0.5 * (u[i, 0] + u[i, 1]) if interior else u[i, 0]
                 elif e == n:
-                    ue = u[i, n - 1]
+                    ue = (0.5 * (u[i, n - 2] + u[i, n - 1]) if interior
+                          else u[i, n - 1])
                 else:
                     ue = 0.5 * (u[i, e - 1] + u[i, e])
                 me = (e - 0.5) + ue
@@ -590,8 +665,8 @@ def pullback_field(double[:, ::1] cdf, double[:, ::1] u, Py_ssize_t[::1] rows,
                 prev = c
 
 
-def gradient_normal_equations(double[:, ::1] warped, Py_ssize_t[::1] where,
-                              double[:, ::1] basis, double[::1] target,
+def gradient_normal_equations(const double[:, ::1] warped, const Py_ssize_t[::1] where,
+                              const double[:, ::1] basis, const double[::1] target,
                               double[:, ::1] normal, double[::1] rhs):
     """Normal equations of one Gauss-Newton step of the linear eddy fit.
 
@@ -617,6 +692,15 @@ def gradient_normal_equations(double[:, ::1] warped, Py_ssize_t[::1] where,
     cdef Py_ssize_t n = warped.shape[1], M = where.shape[0], K = basis.shape[1]
     cdef Py_ssize_t q, r, c, a, b
     cdef double g, res, ga
+    _require(n >= 2, "warped must have at least 2 columns")
+    _require(basis.shape[0] == M and target.shape[0] == M,
+             "basis and target must have one row per entry of where")
+    _require(normal.shape[0] == K and normal.shape[1] == K
+             and rhs.shape[0] == K,
+             "normal must have shape (K, K) and rhs (K,)")
+    for q in range(M):
+        _require(0 <= where[q] < warped.shape[0] * n,
+                 "where has an index out of range")
     with nogil:
         for a in range(K):
             rhs[a] = 0
@@ -642,13 +726,13 @@ def gradient_normal_equations(double[:, ::1] warped, Py_ssize_t[::1] where,
                 normal[a, b] = normal[b, a]
 
 
-def rigid_eddy_normal_equations(double[:, :, ::1] moving,
-                                double[:, :, :, ::1] gradient,
-                                double[:, :, ::1] static, Py_ssize_t step,
-                                double threshold, double[:, ::1] grid2world,
-                                double[:, ::1] world2grid,
-                                double[:, ::1] motion, double[::1] shear,
-                                double[::1] pe, double[::1] center,
+def rigid_eddy_normal_equations(const double[:, :, ::1] moving,
+                                const double[:, :, :, ::1] gradient,
+                                const double[:, :, ::1] static, Py_ssize_t step,
+                                double threshold, const double[:, ::1] grid2world,
+                                const double[:, ::1] world2grid,
+                                const double[:, ::1] motion, const double[::1] shear,
+                                const double[::1] pe, const double[::1] center,
                                 double[:, ::1] normal, double[::1] rhs):
     """Normal equations of one Gauss-Newton step of the rigid registration.
 
@@ -720,9 +804,27 @@ def rigid_eddy_normal_equations(double[:, :, ::1] moving,
     cdef double uu = 0, us = 0
     cdef double Ju[9]
     cdef double Js[9]
-    cdef const double* pm = &moving[0, 0, 0]
-    cdef const double* pg = &gradient[0, 0, 0, 0]
+    cdef const double* pm
+    cdef const double* pg
     cdef Py_ssize_t size = X * Y * Z
+    _require(step >= 1, "step must be at least 1")
+    _require(size >= 1, "moving must not be empty")
+    _require(gradient.shape[0] == 3, "gradient must have shape (3, X, Y, Z)")
+    for i in range(3):
+        _require(static.shape[i] == moving.shape[i]
+                 and gradient.shape[i + 1] == moving.shape[i],
+                 "moving, static and gradient must be on the same grid")
+    _require(grid2world.shape[0] >= 3 and grid2world.shape[1] == 4
+             and world2grid.shape[0] >= 3 and world2grid.shape[1] == 4
+             and motion.shape[0] >= 3 and motion.shape[1] == 4,
+             "grid2world, world2grid and motion must have shape (4, 4)")
+    _require(shear.shape[0] == 3 and pe.shape[0] == 3 and center.shape[0] == 3,
+             "shear, pe and center must have shape (3,)")
+    _require(normal.shape[0] == 9 and normal.shape[1] == 9
+             and rhs.shape[0] == 9,
+             "normal must have shape (9, 9) and rhs (9,)")
+    pm = &moving[0, 0, 0]
+    pg = &gradient[0, 0, 0, 0]
     for i in range(3):
         q[i] = shear[i]
         e[i] = pe[i]
