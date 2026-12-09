@@ -37,6 +37,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 
 import numpy as np
@@ -211,21 +212,45 @@ def set_config(config):
 # Threads, devices, memory
 # ============================================================================
 
+_BLAS_LOCK = threading.Lock()
+_BLAS_DEPTH = 0
+_BLAS_LIMITS = None
+
+
+@contextlib.contextmanager
+def _blas_single_thread_ctx():
+    """Reference-counted single-thread BLAS guard safe across concurrent threads."""
+    global _BLAS_DEPTH, _BLAS_LIMITS
+    try:
+        from threadpoolctl import threadpool_limits
+    except ImportError:
+        yield
+        return
+    with _BLAS_LOCK:
+        if _BLAS_DEPTH == 0:
+            _BLAS_LIMITS = threadpool_limits(limits=1, user_api="blas")
+        _BLAS_DEPTH += 1
+    try:
+        yield
+    finally:
+        with _BLAS_LOCK:
+            _BLAS_DEPTH -= 1
+            if _BLAS_DEPTH == 0 and _BLAS_LIMITS is not None:
+                _BLAS_LIMITS.restore_original_limits()
+                _BLAS_LIMITS = None
+
+
 def _blas_single_thread(fn):
     """Run ``fn`` with the BLAS libraries in the process (OpenBLAS, MKL, ...) limited to one
     thread, and restore them afterwards.
 
     For code that runs in SuCor's own threads and makes many small BLAS calls: each call wakes
-    the BLAS thread pool, whose threads then keep busy the cores that SuCor's threads need. The
-    results do not depend on the BLAS thread count. Does nothing if threadpoolctl is not
+    the BLAS thread pool, whose threads then keep busy the cores that SuCor's threads need.
+    Safe across concurrent threads via reference counting. Does nothing if threadpoolctl is not
     installed."""
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        try:
-            from threadpoolctl import threadpool_limits
-        except ImportError:
-            return fn(*args, **kwargs)
-        with threadpool_limits(limits=1, user_api="blas"):
+        with _blas_single_thread_ctx():
             return fn(*args, **kwargs)
     return wrapper
 
