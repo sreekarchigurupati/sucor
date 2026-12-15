@@ -171,13 +171,13 @@ def test_joint_motion_gradient_matches_finite_differences(pe):
     fs = sc._FluidSSD(np.moveaxis(a, pe, -1))
 
     def value(uu, rv, tr):
-        A = sc._rigid_from_params(rv, tr, center, pe)
+        A = sc._pe_pair_rigid_transform(rv, tr, center, pe)
         return fs.value_grad_motion(
             uu, pe, vol, A[:3, :3], A[:3, 3], spacing, spacing, origin
         )
 
     val, gu, g_rot, g_shift = value(u, rot_v, trans)
-    g_rv, g_tr = sc._rigid_param_grads(rot_v, center, pe, g_rot, g_shift)
+    g_rv, g_tr = sc._pe_pair_rigid_grads(rot_v, center, pe, g_rot, g_shift)
     assert_allclose(
         gu, _numeric_grad(lambda v: value(v, rot_v, trans)[0], u), rtol=1e-5, atol=1e-9
     )
@@ -206,17 +206,28 @@ def test_rotation_derivative():
             assert_allclose(dR[k], ref, atol=1e-8)
 
 
-def test_upsampling_keeps_corners_and_linear_ramps():
-    z, y, x = np.meshgrid(np.arange(5.0), np.arange(4.0), np.arange(6.0), indexing="ij")
-    f = (2 * z - y + 0.5 * x).astype(np.float32)
-    out = sc._upsample(f, (9, 7, 11))
-    zz, yy, xx = np.meshgrid(
-        np.linspace(0, 4, 9), np.linspace(0, 3, 7), np.linspace(0, 5, 11), indexing="ij"
-    )
-    assert_allclose(out, 2 * zz - yy + 0.5 * xx, atol=1e-5)
+def test_upsampling_undoes_the_block_average_of_a_linear_ramp():
+    # even and odd lengths, which the block average pads
+    for shape, ss in (((12, 8, 16), 2), ((13, 9, 15), 2), ((16, 12, 20), 4)):
+        z, y, x = np.indices(shape, dtype=np.float32)
+        f = 2 * z - y + 0.5 * x
+        out = sc._upsample(sc._block_sub(f, ss), shape, ss)
+        inside = tuple(slice(ss, (n // ss - 1) * ss) for n in shape)
+        assert_allclose(out[inside], f[inside], atol=1e-4)
+    f = np.random.default_rng(0).random((5, 4, 6)).astype(np.float32)
     same = np.empty_like(f)
-    upsample_trilinear(f, same, 0, f.shape[0])
+    upsample_trilinear(f, same, 0, 1)
     assert_array_equal(same, f)
+
+
+def test_rigid_size_does_not_depend_on_the_origin():
+    center = np.array([120.0, 90.0, 80.0])
+    A = sc._pe_pair_rigid_transform(np.array([0.0, 0.0, 0.002]), np.zeros(2), center, 0)
+    mm, deg = sc._rigid_size(A, center)
+    assert mm < 1e-9
+    assert_allclose(deg, np.degrees(0.002), rtol=1e-6)
+    A = sc._pe_pair_rigid_transform(np.zeros(3), np.array([3.0, -4.0]), center, 0)
+    assert_allclose(sc._rigid_size(A, center), (5.0, 0.0), atol=1e-6)
 
 
 def test_fold_projection_bounds_the_pe_gradient():

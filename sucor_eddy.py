@@ -75,15 +75,14 @@ def _qspace_kernel(theta, bvals, is_dir, l_ang, l_b, mix):
                  * exp(-(b_i-b_j)^2 / (2 l_b^2))
 
     ``mix`` sets the weight of the angular term, which applies only when both volumes
-    have a direction; pairs that involve a b0 are related by b-value alone. `theta`
+    have a direction; a b0 and a DWI share only the ``1 - mix`` term. `theta`
     already ignores the sign of the directions."""
     b = np.asarray(bvals, dtype=np.float64)
     db = (b[:, None] - b[None, :]) / max(l_b, 1e-6)
     bterm = np.exp(-0.5 * db * db)
     ang = np.exp(-0.5 * (theta / max(l_ang, 1e-6)) ** 2)
-    # the angular term applies only when both volumes have a gradient direction
     dd = is_dir[:, None] & is_dir[None, :]
-    ater = np.where(dd, (1.0 - mix) + mix * ang, 1.0)
+    ater = (1.0 - mix) + mix * np.where(dd, ang, ~is_dir[:, None] & ~is_dir[None, :])
     return ater * bterm
 
 
@@ -721,12 +720,13 @@ def _rigid_about(rotvec, shift, center):
     return A
 
 
-def _register_rigid(moving, static, affine, pe_axis, *, max_iter=20, tol=1e-3):
-    """Rigid motion that brings ``moving`` onto ``static``, by Gauss-Newton on the sum
+def _fit_volume_motion(moving, static, affine, pe_axis, *, max_iter=20, tol=1e-3):
+    """Rigid head motion that brings ``moving`` onto ``static``, by Gauss-Newton on the sum
     of squared differences. A displacement along PE that is linear in position and
-    an intensity scale are fitted with it and discarded
-    (``rigid_eddy_normal_equations``). Without the scale, a volume that is brighter
-    or darker than its prediction, such as the only b0 of a series, is misplaced.
+    an intensity scale are fitted jointly with it and discarded
+    (``rigid_eddy_normal_equations``), so eddy shear is not mistaken for head
+    rotation. Without the scale, a volume that is brighter or darker than its
+    prediction, such as the only b0 of a series, is misplaced.
 
     Both volumes are on the grid of ``affine``. Returns the world affine A with
     ``moving(A x) ~ static(x)``. The fit uses the voxels where ``static``
@@ -779,14 +779,17 @@ def _correct_volume_susceptibility_only(v, *, sh=_POOL, ctx=_VOL_CTX):
     return v
 
 
-def _correct_volume(c, raw_v, pred_v, sc0_d):
+def _correct_volume(c, raw_v, pred_v, sc0_d, b0=False):
     """Rigid motion + eddy PE field of one volume against its GP prediction.
     ``sc0_d``: the downsampled susceptibility-only volume, or None to compute it.
+    ``b0``: if True, the volume has no diffusion gradient and gets no eddy field.
     Returns (corrected volume (float64), rotation, mean |eddy field|)."""
     pe, affine, prealign = c["pe_axis"], c["affine"], c.get("prealign")
     susc, grad = _context_fields(c)
     raw_v = raw_v.astype(np.float64)
-    if c["do_rigid"]:
+    pred_v = np.asarray(pred_v, dtype=np.float64)
+    # a lone b0 has no volume of its contrast to be registered to
+    if c["correct_motion"] and not (b0 and c.get("n_b0", 0) == 1):
         if sc0_d is None:
             sc0_d = _downsample(_joint_resample(raw_v, susc, grad, prealign, pe))
         # The head motion is one rigid transform in world space, so it is estimated on
@@ -794,7 +797,7 @@ def _correct_volume(c, raw_v, pred_v, sc0_d):
         # at full resolution.
         aff_d = _downsampled_affine(affine, raw_v.shape)
         try:
-            A_world = _register_rigid(sc0_d, _downsample(pred_v), aff_d, pe)
+            A_world = _fit_volume_motion(sc0_d, _downsample(pred_v), aff_d, pe)
             A_vox = np.linalg.inv(affine) @ A_world @ affine  # world->full-res voxel
         except np.linalg.LinAlgError:  # nothing to fit, such as an empty prediction
             A_vox = np.eye(4)
@@ -803,6 +806,8 @@ def _correct_volume(c, raw_v, pred_v, sc0_d):
     else:
         A_vox = prealign  # None: identity
     R = np.eye(3) if A_vox is None else _bvec_rotation(A_vox, affine)
+    if b0:  # no diffusion gradient, no eddy field
+        return _joint_resample(raw_v, susc, grad, A_vox, pe), R, 0.0
     sc = _joint_resample(raw_v, susc, grad, A_vox, pe)  # rigid+susceptibility for eddy fit
     eddy_field, _, _ = _fit_volume_eddy_field(
         sc, pred_v, pe, field_model=c["field_model"]
@@ -819,7 +824,7 @@ def _correct_volume_in_worker(v, *, sh=_POOL, ctx=_VOL_CTX):
     """Correct volume ``v`` for ``eddy_correct_series`` (``_correct_volume``)."""
     sc0_d = None if sh["sc0_d"] is None else sh["sc0_d"][v]
     corrected_v, R, mean_u = _correct_volume(
-        ctx, sh["series"][..., v], sh["pred"][v], sc0_d
+        ctx, sh["series"][..., v], sh["pred"][v], sc0_d, bool(ctx["is_b0"][v])
     )
     sh["corrected"][..., v] = corrected_v  # cast to float32 on assignment
     return v, R, mean_u
@@ -835,7 +840,7 @@ def eddy_correct_series(
     affine=None,
     n_iter=3,
     n_workers=None,
-    do_rigid=True,
+    correct_motion=True,
     mask=None,
     b0_thresh=50.0,
     verbose=True,
@@ -872,9 +877,9 @@ def eddy_correct_series(
         Number of prediction and correction rounds.
     n_workers : int, optional
         Worker processes, one volume each. Default: ``sucor.cpu_budget()``.
-    do_rigid : bool, optional
-        Estimate the rigid motion of every volume. Without it only the eddy
-        field is estimated.
+    correct_motion : bool, optional
+        Estimate the rigid head motion of every volume. Without it only the
+        eddy field is estimated.
     mask : ndarray of bool, shape (X, Y, Z), optional
         Voxels used for the prediction. Default: a threshold of the mean b0.
     b0_thresh : float, optional
@@ -906,6 +911,7 @@ def eddy_correct_series(
 
     series = np.asarray(series)  # volumes go to float64 one at a time
     X, Y, Z, N = series.shape
+    pe_axis %= 3
     bvecs = np.asarray(bvecs, dtype=np.float64)
     if bvecs.shape[0] != 3:
         bvecs = bvecs.T
@@ -926,12 +932,15 @@ def eddy_correct_series(
     n_workers = max(1, min(int(n_workers), N))
     mpctx = worker_process_context()  # fork unless unsafe (old macOS)
     use_fork = n_workers > 1 and mpctx.get_start_method() == "fork"
+    is_b0 = np.asarray(bvals) <= b0_thresh
     ctx = {
+        "is_b0": is_b0,
+        "n_b0": int(is_b0.sum()),
         "pe_axis": pe_axis,
         "susc_field": susc,
         "affine": affine,
         "prealign": prealign,
-        "do_rigid": do_rigid,
+        "correct_motion": correct_motion,
         "field_model": field_model,
     }
     _context_fields(ctx)  # the field's PE gradient, once
@@ -954,8 +963,8 @@ def eddy_correct_series(
     try:
         if n_workers > 1:
             corrected = blocks.new("corrected", series.shape, np.float32)
-            pred = blocks.new("pred", (N, X, Y, Z), np.float64)
-            if do_rigid:
+            pred = blocks.new("pred", (N, X, Y, Z), np.float32)
+            if correct_motion:
                 sc0_d = blocks.new("sc0_d", (N,) + d_shape, np.float64)
             if not use_fork:
                 # spawned workers do not inherit the raw series: share a copy
@@ -963,8 +972,8 @@ def eddy_correct_series(
                 spec = blocks.spec()
         else:
             corrected = np.empty(series.shape, dtype=np.float32)
-            pred = np.zeros((N, X, Y, Z), dtype=np.float64)
-            if do_rigid:
+            pred = np.zeros((N, X, Y, Z), dtype=np.float32)
+            if correct_motion:
                 sc0_d = np.empty((N,) + d_shape, dtype=np.float64)
         state = _POOL if n_workers > 1 else {}
         state.update(series=series, corrected=corrected, pred=pred, sc0_d=sc0_d)
@@ -997,7 +1006,7 @@ def eddy_correct_series(
             for v in progress(range(N), "Susceptibility"):
                 _correct_volume_susceptibility_only(v, sh=state, ctx=ctx)
         if mask is None:
-            b0 = corrected[..., np.asarray(bvals) < b0_thresh]
+            b0 = corrected[..., is_b0]
             ref = b0.mean(-1) if b0.size else corrected.mean(-1)
             mask = ref > 0.08 * ref.max()
         midx = np.flatnonzero(np.asarray(mask, dtype=bool).reshape(-1))
@@ -1011,7 +1020,7 @@ def eddy_correct_series(
             t0 = time.time()
             with _S._blas_single_thread_ctx():
                 loo, hyper = _gp_leave_one_out(
-                    _masked_signal(corrected, midx), bvals, bvecs_rot
+                    _masked_signal(corrected, midx), bvals, bvecs_rot * ~is_b0
                 )
             for v in range(N):  # zero outside the mask from the start
                 pred[v].reshape(-1)[midx] = loo[v]
@@ -1163,7 +1172,7 @@ def eddy_correct_pair(
         "affine": affine,
         "n_iter": n_iter,
         "n_workers": n_workers,
-        "do_rigid": True,
+        "correct_motion": True,
         "verbose": verbose,
     }
     if verbose:

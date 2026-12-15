@@ -173,9 +173,9 @@ def _rigid_problem():
     return static, moving.reshape(static.shape) / (1 + shear[0]), affine, motion, shear
 
 
-def test_rigid_registration_with_a_linear_distortion():
+def test_fit_volume_motion_with_a_linear_distortion():
     static, moving, affine, motion, _ = _rigid_problem()
-    A = sucor_eddy._register_rigid(moving, static, affine, 0)
+    A = sucor_eddy._fit_volume_motion(moving, static, affine, 0)
     # the two transforms send the corners of the volume to the same places
     corners = np.array(
         [[i, j, k, 1.0] for i in (0, 39) for j in (0, 43) for k in (0, 35)]
@@ -183,11 +183,40 @@ def test_rigid_registration_with_a_linear_distortion():
     world = corners @ affine.T
     assert_allclose(world @ A.T, world @ motion.T, atol=0.1)  # mm
     # nor does the brightness of the moving volume matter
-    A = sucor_eddy._register_rigid(3.0 * moving, static, affine, 0)
+    A = sucor_eddy._fit_volume_motion(3.0 * moving, static, affine, 0)
     assert_allclose(world @ A.T, world @ motion.T, atol=0.1)
     # identical volumes do not move
-    A = sucor_eddy._register_rigid(static, static, affine, 0)
+    A = sucor_eddy._fit_volume_motion(static, static, affine, 0)
     assert_allclose(A, np.eye(4), atol=1e-9)
+
+
+def test_qspace_kernel_positive_definite_with_b0s():
+    rng = np.random.default_rng(0)
+    dirs = rng.standard_normal((3, 12))
+    dirs /= np.linalg.norm(dirs, axis=0)
+    dirs[:, :2] = 0.0
+    bvals = np.array([0.0, 5.0] + [1000.0] * 10)
+    theta, is_dir = sucor_eddy._angular_gram(dirs)
+    K = sucor_eddy._qspace_kernel(theta, bvals, is_dir, 0.1, 1e6, 1.0)
+    assert np.linalg.eigvalsh(K).min() > -1e-12
+
+
+def test_lone_b0_is_not_moved_or_eddy_corrected():
+    rng = np.random.default_rng(7)
+    base = gaussian_filter(rng.standard_normal((20, 20, 14)), 2.5) + 5.0
+    bvals = np.array([0.0] + [2500.0] * 7)
+    dirs = rng.standard_normal((3, 8))
+    dirs /= np.linalg.norm(dirs, axis=0)
+    dirs[:, 0] = 0.0
+    series = np.stack(
+        [base * (1.0 - 0.6 * (b > 0)) + rng.normal(0, 0.02, base.shape) for b in bvals],
+        axis=-1,
+    )
+    zero_field = np.zeros(base.shape, dtype=np.float64)
+    out, _, _ = sucor_eddy.eddy_correct_series(
+        series, bvals, dirs, zero_field, -3, n_iter=1, n_workers=1, verbose=False
+    )
+    assert_allclose(out[..., 0], series[..., 0].astype(np.float32), atol=1e-5)
 
 
 def test_rigid_eddy_normal_equations():

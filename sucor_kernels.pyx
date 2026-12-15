@@ -386,9 +386,13 @@ def ssd_grad_motion(const real[:, ::1] cdf_a, const real[:, ::1] u,
 
 
 def upsample_trilinear(const real[:, :, ::1] f, real[:, :, ::1] out,
-                       Py_ssize_t first, Py_ssize_t n_planes):
-    """Trilinear resampling of a volume onto a grid whose corner voxels are
-    the input's corner voxels.
+                       Py_ssize_t first, Py_ssize_t factor):
+    """Trilinear resampling of a block-averaged volume onto the fine grid.
+
+    Voxel ``k`` of the input is the mean of the fine voxels ``k * factor`` to
+    ``(k + 1) * factor - 1``, so its center is at ``k * factor + (factor - 1)
+    / 2`` and the fine voxel ``p`` reads the input at ``(p - (factor - 1) /
+    2) / factor``. Positions outside the input take its edge values.
 
     Parameters
     ----------
@@ -400,34 +404,36 @@ def upsample_trilinear(const real[:, :, ::1] f, real[:, :, ::1] out,
     first : int
         Index, along the first axis of the resampled volume, of the first
         plane of ``out``.
-    n_planes : int
-        Length of the first axis of the resampled volume.
+    factor : int
+        Number of fine voxels per input voxel along every axis.
     """
     cdef Py_ssize_t X = f.shape[0], Y = f.shape[1], Z = f.shape[2]
     cdef Py_ssize_t P = out.shape[0], Q = out.shape[1], R = out.shape[2]
     cdef Py_ssize_t p, q, r, i0, i1, j0, j1, k0, k1
-    cdef real sx = <real> (X - 1) / <real> (n_planes - 1) if n_planes > 1 else 0
-    cdef real sy = <real> (Y - 1) / <real> (Q - 1) if Q > 1 else 0
-    cdef real sz = <real> (Z - 1) / <real> (R - 1) if R > 1 else 0
+    cdef real scale = <real> 1 / <real> factor
+    cdef real shift = <real> (factor - 1) / <real> (2 * factor)
     cdef real x, y, z, x1, y1, z1, x0, y0, z0
-    _require(first >= 0 and first + P <= n_planes,
-             "first and out.shape[0] must lie within n_planes")
+    _require(factor >= 1 and first >= 0,
+             "factor must be at least 1 and first at least 0")
     _require(X >= 1 and Y >= 1 and Z >= 1, "f must not be empty")
     with nogil:
         for p in range(P):
-            x = sx * (first + p)
+            x = scale * <real> (first + p) - shift
+            x = 0 if x < 0 else (<real> (X - 1) if x > X - 1 else x)
             i0 = <Py_ssize_t> x
             i1 = i0 + 1 if i0 < X - 1 else i0
             x1 = x - i0
             x0 = 1 - x1
             for q in range(Q):
-                y = sy * q
+                y = scale * <real> q - shift
+                y = 0 if y < 0 else (<real> (Y - 1) if y > Y - 1 else y)
                 j0 = <Py_ssize_t> y
                 j1 = j0 + 1 if j0 < Y - 1 else j0
                 y1 = y - j0
                 y0 = 1 - y1
                 for r in range(R):
-                    z = sz * r
+                    z = scale * <real> r - shift
+                    z = 0 if z < 0 else (<real> (Z - 1) if z > Z - 1 else z)
                     k0 = <Py_ssize_t> z
                     k1 = k0 + 1 if k0 < Z - 1 else k0
                     z1 = z - k0

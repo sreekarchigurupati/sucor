@@ -120,11 +120,11 @@ dirs = rng.standard_normal((3, n)); dirs /= np.linalg.norm(dirs, axis=0); dirs[:
 series = np.stack([base * (1.0 - 0.3 * (b > 0)) + rng.normal(0, 0.05, base.shape)
                    for b in bvals], axis=-1)
 field = 0.8 * np.exp(-((np.indices(base.shape)[0] - 12.0) / 6.0) ** 2)
-kw = dict(affine=np.diag([1.25, 1.25, 1.25, 1.0]), n_iter=2, do_rigid=True, verbose=False)
+kw = dict(affine=np.diag([1.25, 1.25, 1.25, 1.0]), n_iter=2, correct_motion=True, verbose=False)
 # every pooled run before any serial one (fork after threads start crashes on macOS)
 c2, b2, i2 = sucor_eddy.eddy_correct_series(series, bvals, dirs, field, 0, [1.25] * 3,
                                             n_workers=3, **kw)
-kw_nr = dict(kw, do_rigid=False)                        # no cached sc0 in the fork pool
+kw_nr = dict(kw, correct_motion=False)                        # no cached sc0 in the fork pool
 d2, _, _ = sucor_eddy.eddy_correct_series(series, bvals, dirs, field, 0, [1.25] * 3,
                                           n_workers=3, **kw_nr)
 q2, _, iq2 = sucor_eddy.eddy_correct_series(series, bvals, dirs, field, 0, [1.25] * 3,
@@ -167,7 +167,7 @@ c = np.indices(base.shape, dtype=np.float64); c[0] += 0.8
 series[..., 4] = map_coordinates(series[..., 4], c, order=1, mode="nearest")
 field = 0.8 * np.exp(-((np.indices(base.shape)[0] - 12.0) / 6.0) ** 2)
 aff = np.diag([1.25, 1.25, 1.25, 1.0])
-kw = dict(affine=aff, n_iter=2, do_rigid=True, verbose=False)
+kw = dict(affine=aff, n_iter=2, correct_motion=True, verbose=False)
 s1 = sucor_eddy.eddy_correct_series(series, bvals, dirs, field, 0, [1.25] * 3, n_workers=1, **kw)
 s3 = sucor_eddy.eddy_correct_series(series, bvals, dirs, field, 0, [1.25] * 3, n_workers=3, **kw)
 ok = np.array_equal(s1[0], s3[0]) and np.array_equal(s1[1], s3[1])
@@ -196,7 +196,7 @@ dirs = rng.standard_normal((3, 10)); dirs /= np.linalg.norm(dirs, axis=0); dirs[
 series = np.stack([base * (1.0 - 0.3 * (b > 0)) + rng.normal(0, 0.05, base.shape)
                    for b in bvals], axis=-1)
 field = 0.8 * np.exp(-((np.indices(base.shape)[0] - 12.0) / 6.0) ** 2)
-kw = dict(affine=np.diag([1.25, 1.25, 1.25, 1.0]), n_iter=2, do_rigid=True, verbose=False)
+kw = dict(affine=np.diag([1.25, 1.25, 1.25, 1.0]), n_iter=2, correct_motion=True, verbose=False)
 if __name__ == "__main__":
     a = sucor_eddy.eddy_correct_series(series, bvals, dirs, field, 0, [1.25] * 3, n_workers=3, **kw)
     b = sucor_eddy.eddy_correct_series(series, bvals, dirs, field, 0, [1.25] * 3, n_workers=1, **kw)

@@ -56,7 +56,7 @@ def test_eddy_runs_the_data_driven_method_on_both_arms(cli_inputs, monkeypatch):
     monkeypatch.setattr(sys, "argv", _argv(d))
     sucor.main()
     (a_plus, kw_plus), (a_minus, kw_minus) = calls["eddy"]
-    assert kw_plus["n_iter"] == 2 and kw_plus["do_rigid"]
+    assert kw_plus["n_iter"] == 2 and kw_plus["correct_motion"]
     # PE+ gets +field, PE- gets -field (positional: bvals, bvecs, field, pe, vox)
     assert np.all(a_plus[2] == 0.5) and np.all(a_minus[2] == -0.5)
     # the field is estimated from each arm's mean b0 (b-values 5 and 0 are both b0)

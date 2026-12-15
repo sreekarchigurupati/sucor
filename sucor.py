@@ -214,30 +214,78 @@ def set_config(config):
 
 _BLAS_LOCK = threading.Lock()
 _BLAS_DEPTH = 0
-_BLAS_LIMITS = None
+_BLAS_SHARED_ORIG = None
+
+
+@functools.cache
+def _threadpool_controller():
+    """Return the process-wide threadpoolctl controller, or None if unavailable."""
+    try:
+        from threadpoolctl import ThreadpoolController
+    except ImportError:
+        return None
+    return ThreadpoolController()
+
+
+def _clear_openblas_controlling_thread():
+    """Release OpenBLAS controlling-thread ownership in threadpoolctl >= 3.6."""
+    try:
+        from threadpoolctl import OpenBLASController
+    except ImportError:
+        return
+    clear = getattr(OpenBLASController, "clear_controlling_thread", None)
+    if clear is not None:
+        clear(force=True)
 
 
 @contextlib.contextmanager
 def _blas_single_thread_ctx():
-    """Reference-counted single-thread BLAS guard safe across concurrent threads."""
-    global _BLAS_DEPTH, _BLAS_LIMITS
-    try:
-        from threadpoolctl import threadpool_limits
-    except ImportError:
+    """Thread-safe single-thread BLAS guard for OpenMP and pthreads BLAS pools.
+
+    Handles both per-thread OpenMP BLAS libraries (such as conda-forge OpenBLAS,
+    where each thread saves and restores its own limit) and process-wide BLAS
+    libraries (pthreads/Windows OpenBLAS and Accelerate, coordinated via a lock
+    and reference count).
+    """
+    global _BLAS_DEPTH, _BLAS_SHARED_ORIG
+    ctrl = _threadpool_controller()
+    if ctrl is None:
         yield
         return
-    with _BLAS_LOCK:
-        if _BLAS_DEPTH == 0:
-            _BLAS_LIMITS = threadpool_limits(limits=1, user_api="blas")
-        _BLAS_DEPTH += 1
+    blas_libs = ctrl.select(user_api="blas").lib_controllers
+    per_thread = [
+        lib for lib in blas_libs if getattr(lib, "threading_layer", None) == "openmp"
+    ]
+    shared = [
+        lib for lib in blas_libs if getattr(lib, "threading_layer", None) != "openmp"
+    ]
+
+    saved_local = [(lib, lib.num_threads) for lib in per_thread]
+    for lib, _ in saved_local:
+        lib.set_num_threads(1)
+
+    if shared:
+        with _BLAS_LOCK:
+            if _BLAS_DEPTH == 0:
+                _clear_openblas_controlling_thread()
+                _BLAS_SHARED_ORIG = [(lib, lib.num_threads) for lib in shared]
+                for lib, _ in _BLAS_SHARED_ORIG:
+                    lib.set_num_threads(1)
+            _BLAS_DEPTH += 1
     try:
         yield
     finally:
-        with _BLAS_LOCK:
-            _BLAS_DEPTH -= 1
-            if _BLAS_DEPTH == 0 and _BLAS_LIMITS is not None:
-                _BLAS_LIMITS.restore_original_limits()
-                _BLAS_LIMITS = None
+        if shared:
+            with _BLAS_LOCK:
+                _BLAS_DEPTH -= 1
+                if _BLAS_DEPTH == 0 and _BLAS_SHARED_ORIG is not None:
+                    _clear_openblas_controlling_thread()
+                    for lib, orig in _BLAS_SHARED_ORIG:
+                        lib.set_num_threads(orig)
+                    _clear_openblas_controlling_thread()
+                    _BLAS_SHARED_ORIG = None
+        for lib, orig in saved_local:
+            lib.set_num_threads(orig)
 
 
 def _blas_single_thread(fn):
@@ -1341,13 +1389,12 @@ def _block_sub(v, ss):
     )
 
 
-def _upsample(f, target):
-    """Trilinear resampling of a float32 volume onto a grid of shape
-    ``target`` with the same corner voxels."""
+def _upsample(f, target, ss):
+    """Trilinear resampling of a block-averaged float32 volume back to ``target``."""
     f = np.ascontiguousarray(f, dtype=np.float32)
     out = np.empty(tuple(target), dtype=np.float32)
     _on_blocks(
-        lambda lo, hi: upsample_trilinear(f, out[lo:hi], lo, out.shape[0]),
+        lambda lo, hi: upsample_trilinear(f, out[lo:hi], lo, ss),
         out.shape[0],
         size=8,
     )
@@ -1498,7 +1545,7 @@ def _rotation(w):
     return R, dR
 
 
-def _rigid_from_params(rot, trans, center, pe_axis):
+def _pe_pair_rigid_transform(rot, trans, center, pe_axis):
     """4x4 world transform from a rotation vector ``rot`` [3] and the
     cross-PE translation ``trans`` [2], rotating about ``center``."""
     R, _ = _rotation(rot)
@@ -1511,9 +1558,9 @@ def _rigid_from_params(rot, trans, center, pe_axis):
     return A
 
 
-def _rigid_param_grads(rot, center, pe_axis, g_rot, g_shift):
+def _pe_pair_rigid_grads(rot, center, pe_axis, g_rot, g_shift):
     """Gradients in the rotation vector and the cross-PE translation of
-    ``_rigid_from_params``, from the gradients ``g_rot`` and ``g_shift`` in
+    ``_pe_pair_rigid_transform``, from the gradients ``g_rot`` and ``g_shift`` in
     the rotation matrix and the translation of the transform."""
     _, dR = _rotation(rot)
     c = np.asarray(center, dtype=np.float64)
@@ -1631,7 +1678,7 @@ def _run_level(
             if motion is None:
                 ssd_last, g = fs.value_grad(u)
             else:
-                A = _rigid_from_params(
+                A = _pe_pair_rigid_transform(
                     motion["rot"], motion["trans"], motion["center"], pe
                 )
                 ssd_last, g, g_rot, g_shift = fs.value_grad_motion(
@@ -1645,7 +1692,7 @@ def _run_level(
                     motion["origin"],
                 )
                 motion["opt"].step(
-                    _rigid_param_grads(
+                    _pe_pair_rigid_grads(
                         motion["rot"], motion["center"], pe, g_rot, g_shift
                     )
                 )
@@ -1684,7 +1731,7 @@ def _run_level(
     }
 
 
-def _remove_folds(u, pe_axis, *, bound=None):
+def _remove_folds(u, pe_axis, *, bound=None, max_iter=500):
     """Least-squares projection of ``u`` onto
     ``{|u[i + 1] - u[i]| <= bound along PE}``.
 
@@ -1718,7 +1765,7 @@ def _remove_folds(u, pe_axis, *, bound=None):
         else:  # both bounds active on this line: Dykstra
             p = np.zeros(n)
             q = np.zeros(n)
-            for _ in range(500):
+            for _ in range(max_iter):
                 a = isotonic_regression(y + p + ramp).x - ramp
                 p = y + p - a
                 y_new = ramp - isotonic_regression(ramp - (a + q)).x
@@ -1727,6 +1774,12 @@ def _remove_folds(u, pe_axis, *, bound=None):
                 y = y_new
                 if moved < 1e-7 and np.abs(np.diff(y)).max() <= c + 1e-9:
                     break
+        worst = np.abs(np.diff(y)).max()
+        if worst > c + 1e-9:
+            # the alternation ended before it converged: shrink the line about
+            # its mean until the bound holds
+            m = y.mean()
+            y = m + (y - m) * (c / worst)
         # float32 round-off of the field must not put a difference back over
         # the bound
         y32 = y.astype(out.dtype)
@@ -1857,7 +1910,7 @@ def fluid_refine(plus_np, minus_np, init_field, pe_axis, voxel_sizes,
                 f"iter={info['nit']}/{info['max_steps']}{es} dt={info['dt']:.1f}s"
             )
 
-        field = _upsample(field_lv, shape) * ss if ss > 1 else field_lv
+        field = _upsample(field_lv, shape, ss) * ss if ss > 1 else field_lv
 
     fold_lines = 0
     if project:  # after the last upsampling
@@ -1870,7 +1923,7 @@ def fluid_refine(plus_np, minus_np, init_field, pe_axis, voxel_sizes,
         "final_ssd": levels[-1]["ssd"],
     }
     if joint:
-        out["joint_A"] = _rigid_from_params(th_rot, th_trans, motion_center, pe)
+        out["joint_A"] = _pe_pair_rigid_transform(th_rot, th_trans, motion_center, pe)
     return field, out
 
 
@@ -1955,9 +2008,17 @@ def minus_to_plus(img_minus, info, voxel_sizes):
     return out.reshape(img.shape)
 
 
-def _rigid_size(A):
-    """(translation in mm, rotation in degrees) of a world rigid transform."""
-    t = float(np.linalg.norm(A[:3, 3]))
+def _rigid_size(A, center=None):
+    """(translation in mm, rotation in degrees) of a world rigid transform.
+
+    Measures translation at ``center`` (the head centroid) when provided, so
+    rotation about the head does not inflate the translation.
+    """
+    if center is None:
+        t = float(np.linalg.norm(A[:3, 3]))
+    else:
+        c = np.asarray(center, dtype=np.float64)
+        t = float(np.linalg.norm(A[:3, :3] @ c + A[:3, 3] - c))
     cos_t = np.clip((np.trace(A[:3, :3]) - 1.0) / 2.0, -1.0, 1.0)
     return t, float(np.degrees(np.arccos(cos_t)))
 
@@ -1992,7 +2053,12 @@ def estimate_arm_alignment_joint(a_raw, b_raw, pe_axis=0, voxel_sizes=None,
     pe = pe_axis % data_plus.ndim
     a = np.clip(np.asarray(data_plus, np.float64), 0.0, None)
     b = np.clip(np.asarray(data_minus, np.float64), 0.0, None)
-    c_head = np.argwhere(_head_mask(a)).mean(0) * np.asarray(voxel_size, float)
+    head = _head_mask(a)
+    if head.any():
+        c_head = np.argwhere(head).mean(0)
+    else:  # no signal to find the head in: the middle of the grid
+        c_head = (np.array(a.shape) - 1) / 2.0
+    c_head = c_head * np.asarray(voxel_size, float)
     _, info = fluid_refine(
         a, b, np.zeros_like(a), pe, voxel_size,
         schedule=list(FLUID_SCHEDULE[:2]),         # given, so used as it is (its own PE sigma)
@@ -2000,7 +2066,7 @@ def estimate_arm_alignment_joint(a_raw, b_raw, pe_axis=0, voxel_sizes=None,
         device=device, verbose=verbose,
     )
     A = np.asarray(info["joint_A"], np.float64)
-    tot_mm, tot_deg = _rigid_size(A)
+    tot_mm, tot_deg = _rigid_size(A, c_head)
     diag = {
         "total_trans_mm": tot_mm,
         "total_rot_deg": tot_deg,
@@ -2018,13 +2084,14 @@ def estimate_arm_alignment_joint(a_raw, b_raw, pe_axis=0, voxel_sizes=None,
 
 
 def _block_mean(vol, ds):
-    """Block-average by an integer factor (a remainder at the far faces is
-    cropped)."""
+    """Block-average by an integer factor, padding trailing faces with edge values."""
     if ds <= 1:
         return vol
-    sh = [(s // ds) * ds for s in vol.shape[:3]]
-    v = vol[: sh[0], : sh[1], : sh[2]]
-    return v.reshape(sh[0] // ds, ds, sh[1] // ds, ds, sh[2] // ds, ds).mean(
+    pads = [(0, (ds - s % ds) % ds) for s in vol.shape[:3]]
+    if any(p[1] for p in pads):
+        vol = np.pad(vol, pads, mode="edge")
+    a, b, c = vol.shape[:3]
+    return vol.reshape(a // ds, ds, b // ds, ds, c // ds, ds).mean(
         axis=(1, 3, 5)
     )
 
@@ -2087,12 +2154,9 @@ def estimate_arm_gain(a_raw, b_raw, pe_axis=0, voxel_sizes=None, fwhm_mm=24.0,
         np.asarray(ca, np.float64), np.asarray(cb, np.float64), vox_ds, fwhm_mm
     )
     if ds > 1:
-        g = zoom(
-            g,
-            [n / m for n, m in zip(data_plus.shape, g.shape)],
-            order=1,
-            mode="nearest",
-        )
+        # back onto the full grid, each coarse voxel at the center of its block
+        g = zoom(g, ds, order=1, mode="nearest", grid_mode=True)
+        g = g[tuple(slice(n) for n in data_plus.shape)]
     head = _head_mask(data_plus + data_minus)
     return g, {"rms_log_gain": float(np.sqrt(np.mean(g[head] ** 2))),
                "fwhm_mm": fwhm_mm, "downsample": ds}
@@ -2822,6 +2886,8 @@ def estimate_uncertainty(
     run_info = dict(info) if info is not None else {}
     if field is None:
         c_p, c_m, field, _ = sucor(a, b, info_out=run_info, **sucor_kw)
+        if run_info.get("minus_affine") is not None:
+            c_m = minus_to_plus(c_m, run_info, voxel_sizes)
     else:
         field = np.asarray(field, dtype=np.float64)
         if corr_plus is not None and corr_minus is not None:
@@ -2830,12 +2896,29 @@ def estimate_uncertainty(
             if run_info.get("minus_affine") is not None:
                 c_m = minus_to_plus(c_m, run_info, voxel_sizes)
         else:
-            b_al = b
-            if run_info.get("minus_affine") is not None:
-                b_al = _apply_world_affine(b, np.asarray(run_info["minus_affine"], dtype=np.float64),
-                                           a.shape, voxel_sizes)
             f_est = field / float(field_scale) if field_scale != 1.0 else field
-            c_p, c_m = _apply_field_to_4d(a, b_al, np.moveaxis(f_est, pe_axis, -1), pe_axis)
+            if (
+                run_info.get("minus_affine") is not None
+                and run_info.get("field_minus") is not None
+            ):
+                f_minus = np.asarray(run_info["field_minus"], dtype=np.float64)
+                if field_scale != 1.0:
+                    f_minus = f_minus / float(field_scale)
+                c_p = _apply_field_to_data(a, np.moveaxis(f_est, pe_axis, -1), pe_axis, +1)
+                c_m_raw = _apply_field_to_data(
+                    b, np.moveaxis(f_minus, pe_axis, -1), pe_axis, -1
+                )
+                c_m = minus_to_plus(c_m_raw, run_info, voxel_sizes)
+            else:
+                b_al = b
+                if run_info.get("minus_affine") is not None:
+                    b_al = _apply_world_affine(
+                        b, np.asarray(run_info["minus_affine"], dtype=np.float64),
+                        a.shape, voxel_sizes
+                    )
+                c_p, c_m = _apply_field_to_4d(
+                    a, b_al, np.moveaxis(f_est, pe_axis, -1), pe_axis
+                )
 
     compression = field_compression(field, pe_axis=pe_axis)
     pileup_mask = compression >= float(pileup_threshold)
