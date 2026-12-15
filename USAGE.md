@@ -80,8 +80,10 @@ Then drop the `uv run` prefix from the examples below.
 
 ## Outputs
 
-Written to `--out-dir` (default `results/`) as float32 NIfTI. Each output is named
-after its input file, followed by what it is. For
+Written to `--out-dir` (default `results/`) as NIfTI: corrected images preserve
+their input on-disk dtype (scaled via the NIfTI header when integer), while derived
+maps (`field`, `jacobian`, observability maps) are float32 (and `pileup_mask` uint8).
+Each output is named after its input file, followed by what it is. For
 `--plus dwi_LR.nii.gz --minus dwi_RL.nii.gz`:
 
 - `dwi_LR_corrected.nii.gz`, `dwi_RL_corrected.nii.gz`: the two inputs corrected, every
@@ -131,11 +133,11 @@ on any GPU with a Vulkan, Metal or Direct3D 12 driver. The other stages run on t
 ### Diffusion with eddy and motion correction
 
 This needs two full diffusion series and bvals/bvecs for each.
-With `--eddy` the `_corrected` files are the corrected mean b0 of each series, and
-the series themselves are in the eddy outputs. It writes
-`dwi_LR_eddy_corrected.nii.gz` and `dwi_RL_eddy_corrected.nii.gz`, both on the PE+
-grid, and the rotated b-vectors `dwi_LR_eddy_rotated_bvecs` and
-`dwi_RL_eddy_rotated_bvecs`:
+With `--eddy`, it writes the fully corrected 4-D series
+`dwi_LR_corrected.nii.gz` and `dwi_RL_corrected.nii.gz`, both on the PE+
+grid, along with the matching rotated b-vectors and b-values
+`dwi_LR_corrected.bvec` / `dwi_LR_corrected.bval` and
+`dwi_RL_corrected.bvec` / `dwi_RL_corrected.bval`:
 
 ```bash
 uv run python sucor.py --plus dwi_LR.nii.gz --minus dwi_RL.nii.gz --eddy \

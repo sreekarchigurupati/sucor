@@ -786,7 +786,7 @@ def _correct_volume(c, raw_v, pred_v, sc0_d, b0=False):
     Returns (corrected volume (float64), rotation, mean |eddy field|)."""
     pe, affine, prealign = c["pe_axis"], c["affine"], c.get("prealign")
     susc, grad = _context_fields(c)
-    raw_v = raw_v.astype(np.float64)
+    raw_v = np.asarray(raw_v, dtype=np.float64)
     pred_v = np.asarray(pred_v, dtype=np.float64)
     # a lone b0 has no volume of its contrast to be registered to
     if c["correct_motion"] and not (b0 and c.get("n_b0", 0) == 1):
@@ -1092,8 +1092,8 @@ def mean_b0_pair(data_plus, data_minus, bvals_plus, bvals_minus):
     bvals_plus, bvals_minus = np.asarray(bvals_plus), np.asarray(bvals_minus)
     thr = float(min(bvals_plus.min(), bvals_minus.min())) + 100.0
     return (
-        np.asarray(plus_full)[..., bvals_plus < thr].mean(-1).astype(np.float64),
-        np.asarray(minus_full)[..., bvals_minus < thr].mean(-1).astype(np.float64),
+        np.asarray(plus_full)[..., bvals_plus < thr].mean(-1).astype(np.float64, copy=False),
+        np.asarray(minus_full)[..., bvals_minus < thr].mean(-1).astype(np.float64, copy=False),
     )
 
 

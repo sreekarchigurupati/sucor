@@ -63,11 +63,17 @@ def test_eddy_runs_the_data_driven_method_on_both_arms(cli_inputs, monkeypatch):
     plus_in, minus_in = calls["sucor_input"]
     np.testing.assert_allclose(plus_in, data["plus"][..., [0, 3]].mean(-1), rtol=1e-6)
     np.testing.assert_allclose(minus_in, data["minus"][..., [0, 3]].mean(-1), rtol=1e-6)
-    for f in ("plus_eddy_corrected.nii.gz", "minus_eddy_corrected.nii.gz",
-              "plus_eddy_rotated_bvecs", "minus_eddy_rotated_bvecs",
-              "plus_corrected.nii.gz", "minus_corrected.nii.gz", "plus_field.nii.gz",
-              "plus_jacobian.nii.gz"):
+    for f in ("plus_corrected.nii.gz", "minus_corrected.nii.gz",
+              "plus_corrected.bvec", "minus_corrected.bvec",
+              "plus_corrected.bval", "minus_corrected.bval",
+              "plus_field.nii.gz", "plus_jacobian.nii.gz"):
         assert (d / "out" / f).exists()
+    assert not (d / "out" / "plus_eddy_corrected.nii.gz").exists()
+    assert not (d / "out" / "minus_eddy_corrected.nii.gz").exists()
+    assert nib.load(d / "out" / "plus_corrected.nii.gz").shape == data["plus"].shape
+    assert nib.load(d / "out" / "minus_corrected.nii.gz").shape == data["minus"].shape
+    np.testing.assert_allclose(np.loadtxt(d / "out" / "plus_corrected.bval"), BVALS)
+    np.testing.assert_allclose(np.loadtxt(d / "out" / "minus_corrected.bval"), BVALS)
 
 
 def test_eddy_iters_is_passed_through(cli_inputs, monkeypatch):
@@ -104,7 +110,7 @@ def test_pair_passes_minus_series_raw_with_prealign_for_single_interpolation(mon
     assert seen[1][0] is minus and seen[1][1] is None
 
 
-def test_cli_grid_check_int16_promotion_and_header_preservation(tmp_path, monkeypatch):
+def test_cli_grid_check_int16_preservation_and_no_eager_upcast(tmp_path, monkeypatch):
     rng = np.random.default_rng(7)
     aff = np.diag([2.0, 2.0, 2.0, 1.0])
     for name in ("plus.nii.gz", "minus.nii.gz"):
@@ -115,9 +121,11 @@ def test_cli_grid_check_int16_promotion_and_header_preservation(tmp_path, monkey
 
     def fake_sucor(plus, minus, **kw):
         seen_dtypes.extend([plus.dtype, minus.dtype])
+        # Values exceed int16 max (32767) and have fractional parts: nibabel
+        # must preserve int16 on disk via scl_slope/scl_inter without clipping.
         return (
-            plus.astype(np.float32) + 0.25,
-            minus.astype(np.float32) + 0.25,
+            plus.astype(np.float32) * 1.5 + 0.25,
+            minus.astype(np.float32) * 1.5 + 0.25,
             np.zeros(SHAPE, np.float32),
             np.ones(SHAPE, np.float32),
         )
@@ -129,10 +137,22 @@ def test_cli_grid_check_int16_promotion_and_header_preservation(tmp_path, monkey
          "--out-dir", str(tmp_path / "out"), "--pe-axis", "0"],
     )
     sucor.main()
-    assert all(np.issubdtype(dt, np.floating) for dt in seen_dtypes)
+    # Native int16 is passed through without an eager 4-D float32 copy
+    assert seen_dtypes == [np.int16, np.int16]
     out_img = nib.load(tmp_path / "out" / "plus_corrected.nii.gz")
+    assert out_img.get_data_dtype() == np.int16
     assert out_img.header.get_zooms()[3] == pytest.approx(2.4)
-    assert np.any(out_img.get_fdata() != np.rint(out_img.get_fdata()))
+    out_data = out_img.get_fdata()
+    assert out_data.max() > 32767.0
+    assert np.any(out_data != np.rint(out_data))
+
+    # Stage 5 pullback promotes int16 inputs to float32 without clamping >32767
+    vol_i16 = np.full(SHAPE, 30000, dtype=np.int16)
+    ramp = np.linspace(-1.5, 1.5, SHAPE[0], dtype=np.float32)[:, None, None]
+    field = np.broadcast_to(ramp, SHAPE).copy()
+    warped = sucor.apply_field(vol_i16, field, pe_axis=0, pe_direction="plus")
+    assert warped.dtype == np.float32
+    assert warped.max() > 32767.0
 
     # Shifted grid (> 0.1 mm) is refused
     shifted_aff = aff.copy()

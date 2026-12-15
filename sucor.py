@@ -36,6 +36,7 @@ import functools
 import json
 import math
 import os
+import shutil
 import sys
 import threading
 import time
@@ -2243,14 +2244,23 @@ def _apply_field_to_data(
     interpolation="linear",
     num_threads=None,
     jacobian_modulation=True,
+    out_dtype=None,
 ):
     """Apply one 3-D field to a volume or to every volume of a series.
 
     ``sign``: +1 for data acquired with the PE+ polarity, -1 for PE-. The
     interpolation weights are computed once; volumes run in parallel threads
     (NumPy releases the GIL in the pullback). ``jacobian_modulation=False``
-    leaves out the Jacobian factor (``_inverse_mapped_width``)."""
+    leaves out the Jacobian factor (``_inverse_mapped_width``). When
+    ``out_dtype`` is None, integer inputs are promoted to float in the output
+    (``np.result_type(data.dtype, np.float32)``) so Jacobian modulation never
+    rounds or clips full-range scanner data, without upcasting the input array."""
     get_weights, pullback = _INTERPOLATORS[interpolation]
+    target_dtype = (
+        np.result_type(data.dtype, np.float32)
+        if out_dtype is None
+        else np.dtype(out_dtype)
+    )
     n = field_pe_last.shape[-1]
     u_edges = _edges_from_field(field_pe_last.reshape(-1, n))
     mapped_edges = _pe_edges(n)[None, :] + sign * u_edges
@@ -2260,9 +2270,9 @@ def _apply_field_to_data(
     )
     if data.ndim == 3:
         return _apply_weights_to_volume(
-            data, pe_axis, weights, pullback, data.dtype, inverse_width=inverse_width
+            data, pe_axis, weights, pullback, target_dtype, inverse_width=inverse_width
         )
-    out = np.empty(data.shape, dtype=data.dtype)
+    out = np.empty(data.shape, dtype=target_dtype)
 
     def job(v):
         out[..., v] = _apply_weights_to_volume(
@@ -2270,7 +2280,7 @@ def _apply_field_to_data(
             pe_axis,
             weights,
             pullback,
-            data.dtype,
+            target_dtype,
             inverse_width=inverse_width,
         )
 
@@ -2327,7 +2337,8 @@ def apply_field(
     Returns
     -------
     corrected : ndarray
-        Same shape and dtype as ``data``.
+        Same shape as ``data``, with floating-point dtype
+        (``np.result_type(data.dtype, np.float32)``).
 
     See Also
     --------
@@ -2601,12 +2612,12 @@ def sucor(img_plus, img_minus, pe_axis=0, *, voxel_sizes=None, device="cpu", ver
         voxel_sizes = [1.25, 1.25, 1.25]
     voxel_sizes = _float_voxel_sizes(voxel_sizes)
 
-    # The inputs keep their dtype and the outputs match it; only the b0 volumes are converted to
-    # float64, for estimating the field.
+    # Keep inputs in their native dtype in memory; only the b0 volumes are promoted to
+    # float64 for field estimation, and Stage 5 writes directly into a floating-point output.
     a_full = np.asarray(img_plus)
     b_full = np.asarray(img_minus)
-    a_raw = (a_full[..., b0_index] if a_full.ndim == 4 else a_full).astype(np.float64)
-    b_raw = (b_full[..., b0_index] if b_full.ndim == 4 else b_full).astype(np.float64)
+    a_raw = np.asarray(a_full[..., b0_index] if a_full.ndim == 4 else a_full, dtype=np.float64)
+    b_raw = np.asarray(b_full[..., b0_index] if b_full.ndim == 4 else b_full, dtype=np.float64)
     pe = pe_axis % a_raw.ndim
 
     # Stage 0: remove the head motion between the two images, which the later stages would
@@ -3340,16 +3351,21 @@ def main():
         return np.asanyarray(img.dataobj), img.affine, img
 
     def load_3d(p):
-        d, a, img = load_full(p)
-        return (d[..., 0] if d.ndim == 4 else d).astype(np.float64), a, img
+        img = nib.load(p)
+        d = img.dataobj[..., 0] if img.ndim == 4 else img.dataobj
+        return np.asarray(d, dtype=np.float64), img.affine, img
 
-    def save(name, data, affine, *, header=None, dtype=np.float32):
-        arr = np.asarray(data, dtype=dtype)
+    def save(name, data, affine, *, header=None, dtype=None):
         if header is not None:
             hdr = header.copy()
-            hdr.set_data_dtype(dtype)
+            if dtype is not None:
+                hdr.set_data_dtype(dtype)
+                arr = np.asarray(data, dtype=dtype)
+            else:
+                arr = np.asarray(data)
             img_out = nib.Nifti1Image(arr, affine, hdr)
         else:
+            arr = np.asarray(data, dtype=dtype or np.float32)
             img_out = nib.Nifti1Image(arr, affine)
         img_out.to_filename(os.path.join(args.out_dir, name))
 
@@ -3380,9 +3396,8 @@ def main():
             _check_same_grid(plus_img, bold_img)
         except ValueError as e:
             ap.error(str(e))
-        bold_f = np.asarray(bold, dtype=np.result_type(bold, np.float32))
-        apply_plus = bold_f if args.bold_pe == "plus" else None
-        apply_minus = bold_f if args.bold_pe == "minus" else None
+        apply_plus = bold if args.bold_pe == "plus" else None
+        apply_minus = bold if args.bold_pe == "minus" else None
 
     eddy = args.eddy and args.mode == "dmri"
     if eddy:
@@ -3392,10 +3407,6 @@ def main():
         bvals_minus, bvecs_minus = np.loadtxt(args.bvals_minus), np.loadtxt(args.bvecs_minus)
         # the evaluated method estimates the field from each image's mean b0
         plus, minus = sucor_eddy.mean_b0_pair(plus_full, minus_full, bvals_plus, bvals_minus)
-    elif args.mode == "dmri":
-        # Avoid rounding/clamping full-range int16 scanner data inside sucor()
-        plus = np.asarray(plus, dtype=np.result_type(plus, np.float32))
-        minus = np.asarray(minus, dtype=np.result_type(minus, np.float32))
 
     info = {}
     c_plus, c_minus, field, jacobian = sucor(
@@ -3471,17 +3482,21 @@ def main():
             plus_full, minus_full, bvals_plus, bvecs_plus, bvals_minus, bvecs_minus, field,
             args.pe_axis, vox, plus_aff, minus_affine=info.get("minus_affine"),
             n_iter=args.eddy_iters)
-        save(f"{stems['plus']}_eddy_corrected.nii.gz", plus_ec, plus_aff, header=plus_img.header)
+        save(f"{stems['plus']}_corrected.nii.gz", plus_ec, plus_aff, header=plus_img.header)
         hdr_minus = minus_img.header.copy()
         hdr_minus.set_qform(*plus_img.header.get_qform(coded=True))
         hdr_minus.set_sform(*plus_img.header.get_sform(coded=True))
-        save(f"{stems['minus']}_eddy_corrected.nii.gz", minus_ec, plus_aff, header=hdr_minus)
-        np.savetxt(os.path.join(args.out_dir, f"{stems['plus']}_eddy_rotated_bvecs"), bvecs_lr_rot)
-        np.savetxt(os.path.join(args.out_dir, f"{stems['minus']}_eddy_rotated_bvecs"), bvecs_minus_rot)
-
-    # the corrected PE- image stays on the grid of its own acquisition (see sucor())
-    save(f"{stems['plus']}_corrected.nii.gz", c_plus, plus_aff, header=plus_img.header)
-    save(f"{stems['minus']}_corrected.nii.gz", c_minus, minus_aff, header=minus_img.header)
+        save(f"{stems['minus']}_corrected.nii.gz", minus_ec, plus_aff, header=hdr_minus)
+        np.savetxt(os.path.join(args.out_dir, f"{stems['plus']}_corrected.bvec"), bvecs_lr_rot)
+        np.savetxt(os.path.join(args.out_dir, f"{stems['minus']}_corrected.bvec"), bvecs_minus_rot)
+        for src_bval, stem in ((args.bvals_plus, stems["plus"]), (args.bvals_minus, stems["minus"])):
+            dst_bval = os.path.join(args.out_dir, f"{stem}_corrected.bval")
+            if os.path.abspath(src_bval) != os.path.abspath(dst_bval):
+                shutil.copyfile(src_bval, dst_bval)
+    else:
+        # the corrected PE- image stays on the grid of its own acquisition (see sucor())
+        save(f"{stems['plus']}_corrected.nii.gz", c_plus, plus_aff, header=plus_img.header)
+        save(f"{stems['minus']}_corrected.nii.gz", c_minus, minus_aff, header=minus_img.header)
     save(f"{stems['pair']}_field.nii.gz", field, plus_aff)
     save(f"{stems['pair']}_jacobian.nii.gz", jacobian, plus_aff)
     _save_uncertainty(c_plus, c_minus)
