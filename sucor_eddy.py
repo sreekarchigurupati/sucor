@@ -282,11 +282,11 @@ def worker_blas_single_thread():
     setter = _accelerate_blas_setter()
     if setter is not None:
         setter(1)  # BLAS_THREADING_SINGLE_THREADED
-    _S.configure_threads(1)  # and so do SuCor's own threads
+    _S.configure_threads(1)  # and so do SUCOR's own threads
 
 
 def _edges_from_centers(field_centers, n):
-    """(N, n) centre field -> (N, n+1) edge field (SuCor's convention)."""
+    """(N, n) centre field -> (N, n+1) edge field (SUCOR's convention)."""
     fr = field_centers.reshape(-1, n)
     ue = np.empty((fr.shape[0], n + 1))
     ue[:, 1:-1] = 0.5 * (fr[:, :-1] + fr[:, 1:])

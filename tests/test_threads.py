@@ -1,4 +1,4 @@
-"""SuCor runs its CPU threads on its own pool: output does not depend on the thread
+"""SUCOR runs its CPU threads on its own pool: output does not depend on the thread
 count, and an OpenMP runtime in the process (DIPY's macOS wheel bundles its own libomp) does
 not matter.
 
@@ -75,7 +75,7 @@ print(seen[0], sucor._num_threads())
 
 def test_threads_run_next_to_another_openmp_runtime():
     """DIPY's OpenMP code first (its wheel's own runtime), then
-    SuCor on several threads, then DIPY again: no crash, no hang, no warning, and the
+    SUCOR on several threads, then DIPY again: no crash, no hang, no warning, and the
     output of one thread."""
     pytest.importorskip("dipy")
     out = _py(PAIR + r"""
@@ -100,7 +100,7 @@ print(len(set(h)))
 
 def test_stages_run_with_single_threaded_blas(monkeypatch):
     """Stages 3 and 4 run with BLAS on one thread (a multithreaded BLAS pool spinning beside
-    SuCor's threads slows them down), and the limit is lifted after."""
+    SUCOR's threads slows them down), and the limit is lifted after."""
     threadpoolctl = pytest.importorskip("threadpoolctl")
     import sucor as S
 

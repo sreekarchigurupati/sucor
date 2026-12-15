@@ -1,6 +1,6 @@
-# SuCor
+# SUCOR
 
-SuCor corrects susceptibility distortion in echo-planar MRI. It takes a pair of
+SUCOR corrects susceptibility distortion in echo-planar MRI. It takes a pair of
 images acquired with opposite phase-encoding (PE) directions, estimates one
 displacement field along the PE axis, and resamples every volume with that field so
 that the total signal along each PE line is preserved. It works on diffusion and
@@ -19,7 +19,7 @@ functional data. It runs on the CPU, and its refinement step can use a GPU.
 
 ## Install
 
-SuCor needs Python 3.11 or newer and a C compiler, because its inner loops are a
+SUCOR needs Python 3.11 or newer and a C compiler, because its inner loops are a
 small compiled module that is built during the install. Its dependencies are numpy,
 scipy, nibabel and threadpoolctl; it needs neither PyTorch nor DIPY.
 
@@ -58,7 +58,7 @@ apptainer run docker://ghcr.io/sreekarchigurupati/sucor --plus dwi_LR.nii.gz --m
 ```
 
 The image runs on the CPU and uses the CPUs the container is allowed (`docker run
---cpus` and `--cpuset-cpus` are both respected). To use a GPU, install SuCor with pip
+--cpus` and `--cpuset-cpus` are both respected). To use a GPU, install SUCOR with pip
 and pass `--device webgpu`.
 
 ## Quick start
@@ -117,8 +117,8 @@ rounding (about 1% on the difference between the two corrected images). The
 evaluation has not been rerun with the current code.
 
 - Run time. One HCP 3 T b0 pair, 20 participants, on an exclusive node (AMD EPYC
-  7742). With one thread SuCor took 71.6 s and TOPUP 893 s. With eight threads
-  (`topup --nthr=8`) SuCor took 30.9 s and TOPUP 281 s. These are times of a call
+  7742). With one thread SUCOR took 71.6 s and TOPUP 893 s. With eight threads
+  (`topup --nthr=8`) SUCOR took 30.9 s and TOPUP 281 s. These are times of a call
   after the libraries are loaded. The first `sucor()` call in a new process also
   imported parts of PyTorch and SciPy, which took about 6 s with the files cached and
   up to four minutes from a network file system that had not been read before. When
@@ -126,8 +126,8 @@ evaluation has not been rerun with the current code.
   pairs (`sucor-batch`).
 - Accuracy at 3 T (HCP, 1,065 participants, 1,047 of them with a gradient-echo
   fieldmap). The simulated displacement error was 0.33 voxels against 0.37 for TOPUP,
-  and lower with SuCor in 99% of participants. Correlation with the measured fieldmap
-  was 0.939 against 0.936, higher with SuCor in 80%. Edge alignment of the corrected
+  and lower with SUCOR in 99% of participants. Correlation with the measured fieldmap
+  was 0.939 against 0.936, higher with SUCOR in 80%. Edge alignment of the corrected
   b0 with the T2-weighted image was higher in 93%. The same holds in the 675
   participants who were not used to choose the constants.
 - Head motion between the two images. The advantage holds up to 5 mm of motion:
@@ -135,7 +135,7 @@ evaluation has not been rerun with the current code.
   more than 2 mm. Without Stage 0 the correction degrades above 1 mm and is worse
   than no correction above 5 mm.
 - Where TOPUP is ahead. Agreement of the two diffusion series at 7 T (FA difference
-  0.075 after TOPUP, 0.079 after SuCor). Repeatability of the field between
+  0.075 after TOPUP, 0.079 after SUCOR). Repeatability of the field between
   acquisitions (0.53 against 0.55 mm in HCP adults, 0.40 against 0.43 mm in
   children). Agreement of fMRI reference images with the T2-weighted image, by
   margins below 0.003.

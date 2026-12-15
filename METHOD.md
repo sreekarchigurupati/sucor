@@ -1,6 +1,6 @@
-# SuCor: the method, stage by stage
+# SUCOR: the method, stage by stage
 
-SuCor estimates one scalar displacement field along the phase-encoding (PE) axis
+SUCOR estimates one scalar displacement field along the phase-encoding (PE) axis
 from an opposite-PE b0 pair, then applies a mass-conserving CDF pullback with that
 field to every volume of the (4-D) input. This document describes the method stage by
 stage. For installation and commands see `README.md` and `USAGE.md`.

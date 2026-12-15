@@ -1,4 +1,4 @@
-"""WebGPU backend of SuCor's fluid refinement (Stage 4).
+"""WebGPU backend of SUCOR's fluid refinement (Stage 4).
 
 A level of the refinement (see sucor.py) runs on the GPU in
 float32: the difference of the two corrected images, its gradient in the
@@ -94,7 +94,7 @@ def _setup():
 
 
 def unavailable_reason():
-    """Why SuCor cannot run on WebGPU here, or None if it can.
+    """Why SUCOR cannot run on WebGPU here, or None if it can.
 
     Returns
     -------

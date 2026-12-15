@@ -1,6 +1,6 @@
-# SuCor: quick start
+# SUCOR: quick start
 
-SuCor corrects susceptibility (B0) distortion in opposite phase-encoding (PE) EPI
+SUCOR corrects susceptibility (B0) distortion in opposite phase-encoding (PE) EPI
 pairs. It estimates one scalar PE-axis displacement field from a blip-up/blip-down
 b0 pair, then applies a mass-conserving CDF pullback to warp the data back into
 place. It works on diffusion (dMRI) and functional (fMRI) data, and can optionally
@@ -172,7 +172,7 @@ series add `--bold-jacobian`.
 
 The field scales linearly
 with EPI `TotalReadoutTime`. If the pair you estimate from and the data you apply
-to have different readouts, SuCor rescales automatically from co-located BIDS JSON
+to have different readouts, SUCOR rescales automatically from co-located BIDS JSON
 sidecars (e.g. `dwi_LR.json`), or you can pass them explicitly:
 
 ```bash
@@ -315,7 +315,7 @@ See the docstring on `sucor()` in `sucor.py` for the full parameter list.
 
 `sucor()` uses the CPUs the process may use (`--n-cpus`, `SUCOR_N_CPUS`, or
 `sucor.configure_threads(n)`); the result does not depend on the count. The threads are
-SuCor's own pool. SuCor does not use OpenMP, so it runs next to packages that bring
+SUCOR's own pool. SUCOR does not use OpenMP, so it runs next to packages that bring
 their own OpenMP runtime (PyTorch, DIPY, scikit-learn) without affecting them.
 
 ## Eddy and motion correction from Python

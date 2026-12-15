@@ -55,7 +55,7 @@ def test_joint_warp_recovers_known_pe_shift():
     field = np.full_like(vol, shift)  # corrected->raw forward displacement
     # Build the distorted "raw" under that convention: a corrected voxel y is
     # sampled from raw at y + field, so the forward distortion is the inverse,
-    # raw(x) = vol(x - field). This matches SuCor's pullback (corrected = raw at
+    # raw(x) = vol(x - field). This matches SUCOR's pullback (corrected = raw at
     # edges + u for PE+), so _joint_resample(raw, field, ...) recovers vol.
     coords = np.indices(vol.shape, dtype=np.float64)
     coords[0] -= shift

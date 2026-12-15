@@ -1,7 +1,7 @@
 [project]
 name = "sucor"
 version = "1.0.0"
-description = "SuCor: sum-conserving distortion correction of opposite-phase-encoding EPI pairs (dMRI/fMRI), built on closed-form optimal transport."
+description = "SUCOR: sum-conserving distortion correction of opposite-phase-encoding EPI pairs (dMRI/fMRI), built on closed-form optimal transport."
 readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["LICENSE"]

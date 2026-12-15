@@ -1,4 +1,4 @@
-"""Tests of the eddy-current and motion correction that goes with SuCor."""
+"""Tests of the eddy-current and motion correction that goes with SUCOR."""
 
 import numpy as np
 from numpy.testing import assert_allclose, assert_equal

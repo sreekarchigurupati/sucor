@@ -1,4 +1,4 @@
-"""The building blocks of SuCor: pullbacks, the compiled kernels of Stages 0 and 4, the fold
+"""The building blocks of SUCOR: pullbacks, the compiled kernels of Stages 0 and 4, the fold
 removal, Stage 2 on a known shift, and the choice of device."""
 
 import numpy as np
@@ -60,7 +60,7 @@ def _smooth_field(shape, *, peak=3.0):
 
 
 def _make_pair(*, motion_mm=(0.0, 0.0, 0.0)):
-    """An opposite-PE pair that SuCor's own pullback inverts: the inverse of
+    """An opposite-PE pair that SUCOR's own pullback inverts: the inverse of
     the pullback by +u is the pullback by -u, so the distorted PE+ arm is
     built with the PE- correction and vice versa."""
     gt = _phantom()

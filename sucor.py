@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SuCor: susceptibility distortion correction for a pair of EPI images acquired with opposite
+"""SUCOR: susceptibility distortion correction for a pair of EPI images acquired with opposite
 phase-encoding (PE) directions.
 
 Stages (numbered as in the paper):
@@ -292,8 +292,8 @@ def _blas_single_thread(fn):
     """Run ``fn`` with the BLAS libraries in the process (OpenBLAS, MKL, ...) limited to one
     thread, and restore them afterwards.
 
-    For code that runs in SuCor's own threads and makes many small BLAS calls: each call wakes
-    the BLAS thread pool, whose threads then keep busy the cores that SuCor's threads need.
+    For code that runs in SUCOR's own threads and makes many small BLAS calls: each call wakes
+    the BLAS thread pool, whose threads then keep busy the cores that SUCOR's threads need.
     Safe across concurrent threads via reference counting. Does nothing if threadpoolctl is not
     installed."""
     @functools.wraps(fn)
@@ -315,21 +315,21 @@ def resolve_device(device="auto"):
     if reason is None:
         return "webgpu"
     if device == "webgpu":
-        raise RuntimeError(f"SuCor cannot run on WebGPU: {reason}")
+        raise RuntimeError(f"SUCOR cannot run on WebGPU: {reason}")
     return "cpu"
 
 
 _POOLS = {}
-_THREADS = [None]                                  # the thread count of the SuCor call in progress
+_THREADS = [None]                                  # the thread count of the SUCOR call in progress
 
 
 def _num_threads():
-    """SuCor's thread count: that of the call in progress (``_thread_context``), else 1."""
+    """SUCOR's thread count: that of the call in progress (``_thread_context``), else 1."""
     return _THREADS[0] or 1
 
 
 def _pool():
-    """A thread pool with SuCor's thread count, kept for reuse."""
+    """A thread pool with SUCOR's thread count, kept for reuse."""
     n = _num_threads()
     key = (os.getpid(), n)                         # a forked worker process gets its own pool
     if key not in _POOLS:
@@ -481,7 +481,7 @@ def _requested_cpus():
 
 
 def cpu_budget():
-    """Number of CPUs SuCor's worker pools use: the explicit request if given, else
+    """Number of CPUs SUCOR's worker pools use: the explicit request if given, else
     everything available to this process."""
     return _requested_cpus() or available_cpus()
 
@@ -490,7 +490,7 @@ _THREADS_SET = {}
 
 
 def configure_threads(n=None):
-    """Set the number of CPU threads SuCor uses (``n``) and return the number in force.
+    """Set the number of CPU threads SUCOR uses (``n``) and return the number in force.
 
     Without ``n`` the count is, in this order: an earlier ``configure_threads(n)``;
     SUCOR_N_CPUS if set; else the CPUs this process may use (``available_cpus()``).
@@ -509,9 +509,9 @@ def _resolve_num_threads(num_threads):
 
 @contextlib.contextmanager
 def _threads(num_threads=None):
-    """Context: SuCor's own threads number ``num_threads`` (default: ``configure_threads()``).
+    """Context: SUCOR's own threads number ``num_threads`` (default: ``configure_threads()``).
 
-    The threads are SuCor's own pool (``_pool``): every stage is cut into slabs of a volume or
+    The threads are SUCOR's own pool (``_pool``): every stage is cut into slabs of a volume or
     blocks of lines, and each thread works through them with NumPy, SciPy and compiled calls
     that release the GIL. The results do not depend on the thread count."""
     old = _THREADS[0]
@@ -524,7 +524,7 @@ def _threads(num_threads=None):
 
 @contextlib.contextmanager
 def _thread_context():
-    """Context of a SuCor call: sets its thread count (``configure_threads``) and restores the
+    """Context of a SUCOR call: sets its thread count (``configure_threads``) and restores the
     previous state on exit. A call made inside another keeps the outer call's count."""
     if _THREADS[0] is not None:
         yield
@@ -1070,7 +1070,7 @@ def _on_fixed_blocks(job, n, size):
 
 
 def _rfftn(x):
-    """``scipy.fft.rfftn`` of a real array of 2 or more dimensions, on SuCor's threads.
+    """``scipy.fft.rfftn`` of a real array of 2 or more dimensions, on SUCOR's threads.
 
     SciPy's own threads (``workers``) change the last digits of the result with their number,
     because the lines a thread gets decide which of them are transformed together in one SIMD
@@ -2222,7 +2222,7 @@ def _apply_weights_to_volume(
 
 
 def _num_workers(n_voxels_3d, num_threads):
-    """Thread count for the 4-D pullback: ``num_threads`` if given, else SuCor's thread count,
+    """Thread count for the 4-D pullback: ``num_threads`` if given, else SUCOR's thread count,
     limited to 8 unless the user asked for a number (``configure_threads(n)`` or
     SUCOR_N_CPUS), and few enough that the float64 working sets (about 32 bytes per voxel each)
     fit in the available memory."""
@@ -2290,7 +2290,7 @@ def apply_field(
     num_threads=None,
     jacobian_modulation=True,
 ):
-    """Correct EPI data with a SuCor displacement field.
+    """Correct EPI data with a SUCOR displacement field.
 
     Mass-conserving pullback of the cumulative sum along PE:
     ``corrected(x) = data(x + s u(x)) |1 + s du/dx|`` with ``s = +1`` for data
@@ -2354,7 +2354,7 @@ def apply_field(
 
 
 def rescale_field(field, scale, *, pe_axis=0):
-    """Rescale a SuCor field for data with another EPI readout time.
+    """Rescale a SUCOR field for data with another EPI readout time.
 
     The displacement in voxels is proportional to the total readout time of
     the EPI acquisition. A field estimated from one acquisition (e.g. a
@@ -3140,7 +3140,7 @@ def _cli_field_scale(mode, readout_estimate, readout_apply, plus, minus, bold):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="SuCor distortion correction for opposite-PE EPI pairs."
+        description="SUCOR distortion correction for opposite-PE EPI pairs."
     )
     ap.add_argument("--mode", choices=["dmri", "fmri"], default="dmri",
                     help="dmri: estimate from DWI b0 pair and correct the "
@@ -3198,7 +3198,7 @@ def main():
                     help="Where the refinement (Stage 4) runs: cpu (default), webgpu (a GPU "
                          "through the wgpu package), or auto (the GPU if one is found).")
     ap.add_argument("--n-cpus", type=int, default=None, metavar="N",
-                    help="CPUs to use for SuCor's parallel steps (eddy/motion "
+                    help="CPUs to use for SUCOR's parallel steps (eddy/motion "
                          "workers, 4-D field application). Default: every CPU "
                          "available to this process -- respects SLURM/taskset "
                          "affinity and container CPU limits, not just the "

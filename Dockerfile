@@ -1,7 +1,7 @@
-# SuCor command-line image.
+# SUCOR command-line image.
 #   docker run --rm -v "$PWD":/data ghcr.io/sreekarchigurupati/sucor --help
 #
-# One image for every machine: SuCor runs on the CPU, with its inner loops compiled here.
+# One image for every machine: SUCOR runs on the CPU, with its inner loops compiled here.
 # The first stage has the compiler; the image itself has only Python and the packages.
 FROM python:3.12-slim AS build
 

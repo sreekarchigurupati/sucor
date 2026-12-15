@@ -1,4 +1,4 @@
-"""Regression tests for SuCor's inter-arm (Stage 0) motion alignment.
+"""Regression tests for SUCOR's inter-arm (Stage 0) motion alignment.
 
 Susceptibility displacement is ODD under a PE-polarity flip; bulk subject
 motion between the two runs is EVEN. The shared-field forward model can only
@@ -53,9 +53,9 @@ def _distort(vol, field, sign):
 
 
 def _make_pair(motion_mm=(0.0, 0.0, 0.0)):
-    """Build an opposite-PE pair that sucor's own pullback inverts.
+    """Build an opposite-PE pair that SUCOR's own pullback inverts.
 
-    sucor corrects with pullback(plus, e + u) and pullback(minus, e - u), and
+    SUCOR corrects with pullback(plus, e + u) and pullback(minus, e - u), and
     the inverse of a pullback by +u is a pullback by -u, so the *distorted*
     arms must be built with the opposite signs.
     """
@@ -98,7 +98,7 @@ def test_pe_parallel_translation_is_a_gauge_freedom():
     field offset and the corrected arms still agree -- the only consequence is
     a global PE offset of the reconstructed anatomy, which any downstream
     registration to a structural image removes. This degeneracy is inherent to
-    the reversed-gradient formulation, not specific to SuCor.
+    the reversed-gradient formulation, not specific to SUCOR.
     """
     plus, minus, _, _ = _make_pair(motion_mm=(5.0, 0.0, 0.0))
     _, diag = S.estimate_arm_alignment_joint(plus, minus, pe_axis=PE, voxel_sizes=VOX)

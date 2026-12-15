@@ -1,4 +1,4 @@
-"""Run independent SuCor pairs concurrently without changing per-pair calculations.
+"""Run independent SUCOR pairs concurrently without changing per-pair calculations.
 
 Manifest: one JSON object per line with plus, minus, out_dir and optional args (a list
 of additional single-pair CLI flags). Paths are relative to the manifest directory.
@@ -147,7 +147,7 @@ def _run_job(job: dict, base: Path, threads: int) -> str:
                "--out-dir", str(tmp), "--n-cpus", str(threads), *job["args"]]
         result = subprocess.run(cmd, cwd=base, env=env, capture_output=True, text=True)
         if result.returncode:
-            raise RuntimeError(f"{job['plus']}: SuCor exited {result.returncode}\n{result.stderr[-3000:]}")
+            raise RuntimeError(f"{job['plus']}: SUCOR exited {result.returncode}\n{result.stderr[-3000:]}")
         if out.exists():
             raise RuntimeError(f"output directory appeared during run: {out}")
         tmp.rename(out)
