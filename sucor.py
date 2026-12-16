@@ -229,7 +229,7 @@ def _threadpool_controller():
 
 
 def _clear_openblas_controlling_thread():
-    """Release OpenBLAS controlling-thread ownership in threadpoolctl >= 3.6."""
+    """Release OpenBLAS controlling-thread ownership in threadpoolctl >= 3.8."""
     try:
         from threadpoolctl import OpenBLASController
     except ImportError:
@@ -239,14 +239,41 @@ def _clear_openblas_controlling_thread():
         clear(force=True)
 
 
+def _is_per_thread_blas(lib):
+    """Return True when ``lib.set_num_threads`` is scoped to the calling thread.
+
+    In ``threadpoolctl < 3.8``, ``OpenBLASController`` always calls the
+    process-wide ``openblas_set_num_threads`` even for OpenMP builds. Starting
+    in 3.8 (which introduced ``OpenBLASController.clear_controlling_thread``),
+    OpenMP OpenBLAS calls ``omp_set_num_threads``, which is per-thread on
+    POSIX (``libgomp``/``libomp``/``libiomp``) though still process-wide on
+    Windows (MSVC OpenMP). MKL always uses ``MKL_Set_Num_Threads_Local``.
+    """
+    internal_api = getattr(lib, "internal_api", None)
+    if internal_api == "mkl":
+        return True
+    if (
+        internal_api == "openblas"
+        and getattr(lib, "threading_layer", None) == "openmp"
+        and sys.platform != "win32"
+    ):
+        try:
+            from threadpoolctl import OpenBLASController
+        except ImportError:
+            return False
+        return hasattr(OpenBLASController, "clear_controlling_thread")
+    return False
+
+
 @contextlib.contextmanager
 def _blas_single_thread_ctx():
     """Thread-safe single-thread BLAS guard for OpenMP and pthreads BLAS pools.
 
-    Handles both per-thread OpenMP BLAS libraries (such as conda-forge OpenBLAS,
-    where each thread saves and restores its own limit) and process-wide BLAS
-    libraries (pthreads/Windows OpenBLAS and Accelerate, coordinated via a lock
-    and reference count).
+    Handles both per-thread BLAS libraries (MKL, and POSIX OpenMP OpenBLAS
+    under ``threadpoolctl >= 3.8``, where each thread saves and restores its
+    own limit) and process-wide BLAS libraries (pthreads/Windows OpenBLAS,
+    OpenMP OpenBLAS under ``threadpoolctl < 3.8``, BLIS, and FlexiBLAS,
+    coordinated via a lock and reference count).
     """
     global _BLAS_DEPTH, _BLAS_SHARED_ORIG
     ctrl = _threadpool_controller()
@@ -254,39 +281,40 @@ def _blas_single_thread_ctx():
         yield
         return
     blas_libs = ctrl.select(user_api="blas").lib_controllers
-    per_thread = [
-        lib for lib in blas_libs if getattr(lib, "threading_layer", None) == "openmp"
-    ]
-    shared = [
-        lib for lib in blas_libs if getattr(lib, "threading_layer", None) != "openmp"
-    ]
+    per_thread = [lib for lib in blas_libs if _is_per_thread_blas(lib)]
+    shared = [lib for lib in blas_libs if not _is_per_thread_blas(lib)]
 
     saved_local = [(lib, lib.num_threads) for lib in per_thread]
-    for lib, _ in saved_local:
-        lib.set_num_threads(1)
-
-    if shared:
-        with _BLAS_LOCK:
-            if _BLAS_DEPTH == 0:
-                _clear_openblas_controlling_thread()
-                _BLAS_SHARED_ORIG = [(lib, lib.num_threads) for lib in shared]
-                for lib, _ in _BLAS_SHARED_ORIG:
-                    lib.set_num_threads(1)
-            _BLAS_DEPTH += 1
+    entered_shared = False
     try:
+        for lib, _ in saved_local:
+            lib.set_num_threads(1)
+
+        if shared:
+            with _BLAS_LOCK:
+                if _BLAS_DEPTH == 0:
+                    _clear_openblas_controlling_thread()
+                    _BLAS_SHARED_ORIG = [(lib, lib.num_threads) for lib in shared]
+                    for lib, _ in _BLAS_SHARED_ORIG:
+                        lib.set_num_threads(1)
+                _BLAS_DEPTH += 1
+                entered_shared = True
+
         yield
     finally:
-        if shared:
+        if entered_shared:
             with _BLAS_LOCK:
                 _BLAS_DEPTH -= 1
                 if _BLAS_DEPTH == 0 and _BLAS_SHARED_ORIG is not None:
                     _clear_openblas_controlling_thread()
                     for lib, orig in _BLAS_SHARED_ORIG:
-                        lib.set_num_threads(orig)
+                        if orig is not None:
+                            lib.set_num_threads(orig)
                     _clear_openblas_controlling_thread()
                     _BLAS_SHARED_ORIG = None
         for lib, orig in saved_local:
-            lib.set_num_threads(orig)
+            if orig is not None:
+                lib.set_num_threads(orig)
 
 
 def _blas_single_thread(fn):
@@ -1634,7 +1662,7 @@ def _run_level(
     and the result agrees with the CPU's to rounding, amplified by the
     iteration. Returns (field, diagnostics)."""
     ndim = field_lv.ndim
-    pe = pe_axis % ndim
+    pe = _check_pe_axis(pe_axis)
     a_pe = np.ascontiguousarray(np.moveaxis(lr_lv, pe, -1), dtype=np.float32)
     b_pe = np.ascontiguousarray(np.moveaxis(rl_lv, pe, -1), dtype=np.float32)
     u = np.array(np.moveaxis(field_lv, pe, -1), dtype=np.float32, order="C")
@@ -1835,7 +1863,7 @@ def fluid_refine(plus_np, minus_np, init_field, pe_axis, voxel_sizes,
     data_plus, data_minus = plus_np, minus_np
     motion_center = None if joint_motion is None else joint_motion["centre"]
     shape = data_plus.shape
-    pe = pe_axis % len(shape)
+    pe = _check_pe_axis(pe_axis)
 
     sf = 100.0 / (0.5 * (float(data_plus.mean()) + float(data_minus.mean())))
     lr_sc = (data_plus * sf).astype(np.float32)
@@ -2051,7 +2079,7 @@ def estimate_arm_alignment_joint(a_raw, b_raw, pe_axis=0, voxel_sizes=None,
     if momentum is _DEFAULT or momentum is None:
         momentum = STAGE0_MOMENTUM
     data_plus, data_minus = a_raw, b_raw
-    pe = pe_axis % data_plus.ndim
+    pe = _check_pe_axis(pe_axis)
     a = np.clip(np.asarray(data_plus, np.float64), 0.0, None)
     b = np.clip(np.asarray(data_minus, np.float64), 0.0, None)
     head = _head_mask(a)
@@ -2111,7 +2139,7 @@ def _smooth_log_ratio(ca, cb, voxel_size, fwhm_mm):
 @_with_thread_context
 def estimate_arm_gain(a_raw, b_raw, pe_axis=0, voxel_sizes=None, fwhm_mm=24.0,
                       downsample=2, device="cpu", tau_charb=1.5, denoise_every=10,
-                      stage4_momentum=_DEFAULT):
+                      stage4_momentum=_DEFAULT, refine=True):
     """Stage 1: the smooth intensity ratio between the PE+ and PE- images, as log(g+/g-).
 
     The two images are separate acquisitions, so their coil sensitivity profiles (receive and,
@@ -2132,7 +2160,7 @@ def estimate_arm_gain(a_raw, b_raw, pe_axis=0, voxel_sizes=None, fwhm_mm=24.0,
     voxel_size = _float_voxel_sizes(voxel_sizes)
     device = resolve_device(device)
     data_plus, data_minus = a_raw, b_raw
-    pe = pe_axis % data_plus.ndim
+    pe = _check_pe_axis(pe_axis)
     ds = max(1, int(downsample))
     a_ds, b_ds = _block_mean(data_plus, ds), _block_mean(data_minus, ds)
     vox_ds = [float(v) * ds for v in voxel_size]
@@ -2143,7 +2171,7 @@ def estimate_arm_gain(a_raw, b_raw, pe_axis=0, voxel_sizes=None, fwhm_mm=24.0,
         vox_ds,
         tau_charb=tau_charb,
         denoise_every=denoise_every,
-        refine=True,
+        refine=refine,
         momentum=stage4_momentum,
         patience=None,
         device=device,
@@ -2172,6 +2200,16 @@ _INTERPOLATORS = {
     "linear": (_linear_weights, _pullback_batch),
     "cubic": (_cubic_weights, _pullback_batch_cubic),
 }
+
+
+def _check_pe_axis(pe_axis):
+    """Validate that ``pe_axis`` is a spatial voxel axis (0, 1, or 2)."""
+    if isinstance(pe_axis, bool) or not isinstance(pe_axis, (int, np.integer)):
+        raise TypeError(f"pe_axis must be an int (0, 1 or 2), not {pe_axis!r}")
+    pe = int(pe_axis)
+    if pe not in (0, 1, 2):
+        raise ValueError(f"pe_axis must be 0, 1 or 2, not {pe_axis!r}")
+    return pe
 
 
 def _check_interpolation(interpolation):
@@ -2352,7 +2390,7 @@ def apply_field(
     data = np.asarray(data)
     if data.shape[:3] != np.shape(field):
         raise ValueError(f"data {data.shape} and field {np.shape(field)} differ")
-    pe = pe_axis % 3
+    pe = _check_pe_axis(pe_axis)
     return _apply_field_to_data(
         data,
         _pe_last(field, pe),
@@ -2393,7 +2431,7 @@ def rescale_field(field, scale, *, pe_axis=0):
     --------
     sucor, apply_field
     """
-    pe = pe_axis % 3
+    pe = _check_pe_axis(pe_axis)
     rescaled, _ = _remove_folds(_pe_last(field, pe) * scale, -1)
     return np.moveaxis(rescaled, -1, pe)
 
@@ -2420,7 +2458,7 @@ def field_jacobian(field, *, pe_axis=0):
     --------
     sucor, apply_field
     """
-    pe = pe_axis % 3
+    pe = _check_pe_axis(pe_axis)
     return np.moveaxis(_jacobian_pe_last(_pe_last(field, pe)), -1, pe)
 
 
@@ -2618,7 +2656,7 @@ def sucor(img_plus, img_minus, pe_axis=0, *, voxel_sizes=None, device="cpu", ver
     b_full = np.asarray(img_minus)
     a_raw = np.asarray(a_full[..., b0_index] if a_full.ndim == 4 else a_full, dtype=np.float64)
     b_raw = np.asarray(b_full[..., b0_index] if b_full.ndim == 4 else b_full, dtype=np.float64)
-    pe = pe_axis % a_raw.ndim
+    pe = _check_pe_axis(pe_axis)
 
     # Stage 0: remove the head motion between the two images, which the later stages would
     # mistake for field. ``b_est`` is the PE- image on the PE+ grid, used only to estimate the
@@ -2648,7 +2686,8 @@ def sucor(img_plus, img_minus, pe_axis=0, *, voxel_sizes=None, device="cpu", ver
         t0 = time.time()
         log_gain, gain_diag = estimate_arm_gain(
             a_est, b_est, pe_axis=pe, voxel_sizes=voxel_sizes, device=device,
-            tau_charb=tau_charb, denoise_every=denoise_every, stage4_momentum=stage4_momentum)
+            tau_charb=tau_charb, denoise_every=denoise_every, stage4_momentum=stage4_momentum,
+            refine=refine)
         if info_out is not None:
             info_out["arm_gain"] = gain_diag
         if verbose:
@@ -2671,7 +2710,12 @@ def sucor(img_plus, img_minus, pe_axis=0, *, voxel_sizes=None, device="cpu", ver
     # Rescale the field for a different readout time, before it is applied: the displacement in
     # voxels is proportional to the EPI TotalReadoutTime. Stage 4 already ends by removing
     # folds; a rescaled field, or Stage 3's when Stage 4 is skipped, has them removed here.
+    if info_out is not None:
+        info_out["field_scale"] = float(field_scale)
     if field_scale != 1.0:
+        if info_out is not None:
+            f_unscaled = field if refine else _remove_folds(field, -1)[0]
+            info_out["field_unscaled"] = np.moveaxis(f_unscaled, -1, pe)
         field = field * field_scale
     if field_scale != 1.0 or not refine:
         field, k = _remove_folds(field, -1)
@@ -2812,14 +2856,15 @@ def field_compression(field, pe_axis=0):
     non-invertible signal pile-up where distinct anatomical locations collapse
     into the same voxel.
     """
-    f = np.moveaxis(np.asarray(field, dtype=np.float64), pe_axis, -1)
+    pe = _check_pe_axis(pe_axis)
+    f = np.moveaxis(np.asarray(field, dtype=np.float64), pe, -1)
     if f.shape[-1] < 2:
-        return np.zeros(f.shape, dtype=np.float32)
+        return np.zeros(np.asarray(field).shape, dtype=np.float32)
     diff = np.abs(np.diff(f, axis=-1))
     comp = np.zeros_like(f)
     comp[..., :-1] = np.maximum(comp[..., :-1], diff)
     comp[..., 1:] = np.maximum(comp[..., 1:], diff)
-    return np.moveaxis(comp, -1, pe_axis).astype(np.float32)
+    return np.moveaxis(comp, -1, pe).astype(np.float32)
 
 
 def _noise_sigma_second_diff(img, mask):
@@ -2875,14 +2920,17 @@ def estimate_uncertainty(
         raise ValueError("n_samples must be 0 or at least 2")
     if not (0.0 < float(pileup_threshold) <= 1.0):
         raise ValueError("pileup_threshold must lie in (0, 1]")
+    if not field_scale > 0:
+        raise ValueError(f"field_scale must be positive, not {field_scale!r}")
 
+    pe = _check_pe_axis(pe_axis)
     a = np.asarray(data_plus[..., 0] if np.ndim(data_plus) == 4 else data_plus, dtype=np.float64)
     b = np.asarray(data_minus[..., 0] if np.ndim(data_minus) == 4 else data_minus, dtype=np.float64)
     if voxel_sizes is None:
         voxel_sizes = [1.25, 1.25, 1.25]
 
     sucor_kw = dict(
-        pe_axis=pe_axis,
+        pe_axis=pe,
         tau_charb=tau_charb,
         refine=refine,
         align_arms=align_arms,
@@ -2897,41 +2945,40 @@ def estimate_uncertainty(
     run_info = dict(info) if info is not None else {}
     if field is None:
         c_p, c_m, field, _ = sucor(a, b, info_out=run_info, **sucor_kw)
+        reuse_corr = field_scale == 1.0
+    else:
+        field = np.asarray(field, dtype=np.float64)
+        reuse_corr = (
+            corr_plus is not None
+            and corr_minus is not None
+            and (field_scale == 1.0 or run_info.get("field_scale") == 1.0)
+        )
+        if reuse_corr:
+            c_p = np.asarray(corr_plus[..., 0] if np.ndim(corr_plus) == 4 else corr_plus, dtype=np.float64)
+            c_m = np.asarray(corr_minus[..., 0] if np.ndim(corr_minus) == 4 else corr_minus, dtype=np.float64)
+
+    if reuse_corr:
         if run_info.get("minus_affine") is not None:
             c_m = minus_to_plus(c_m, run_info, voxel_sizes)
     else:
-        field = np.asarray(field, dtype=np.float64)
-        if corr_plus is not None and corr_minus is not None:
-            c_p = np.asarray(corr_plus[..., 0] if np.ndim(corr_plus) == 4 else corr_plus, dtype=np.float64)
-            c_m = np.asarray(corr_minus[..., 0] if np.ndim(corr_minus) == 4 else corr_minus, dtype=np.float64)
-            if run_info.get("minus_affine") is not None:
-                c_m = minus_to_plus(c_m, run_info, voxel_sizes)
+        if "field_unscaled" in run_info:
+            f_est = np.asarray(run_info["field_unscaled"], dtype=np.float64)
+        elif field_scale != 1.0:
+            f_est = field / float(field_scale)
         else:
-            f_est = field / float(field_scale) if field_scale != 1.0 else field
-            if (
-                run_info.get("minus_affine") is not None
-                and run_info.get("field_minus") is not None
-            ):
-                f_minus = np.asarray(run_info["field_minus"], dtype=np.float64)
-                if field_scale != 1.0:
-                    f_minus = f_minus / float(field_scale)
-                c_p = _apply_field_to_data(a, np.moveaxis(f_est, pe_axis, -1), pe_axis, +1)
-                c_m_raw = _apply_field_to_data(
-                    b, np.moveaxis(f_minus, pe_axis, -1), pe_axis, -1
-                )
-                c_m = minus_to_plus(c_m_raw, run_info, voxel_sizes)
-            else:
-                b_al = b
-                if run_info.get("minus_affine") is not None:
-                    b_al = _apply_world_affine(
-                        b, np.asarray(run_info["minus_affine"], dtype=np.float64),
-                        a.shape, voxel_sizes
-                    )
-                c_p, c_m = _apply_field_to_4d(
-                    a, b_al, np.moveaxis(f_est, pe_axis, -1), pe_axis
-                )
+            f_est = field
+        f_last = np.moveaxis(f_est, pe, -1)
+        c_p = _apply_field_to_data(a, f_last, pe, +1)
+        if run_info.get("minus_affine") is not None:
+            A_align = np.asarray(run_info["minus_affine"], dtype=np.float64)
+            fm = _field_in_moving_frame(f_est, A_align, voxel_sizes)
+            fm, _ = _remove_folds(fm, pe)
+            c_m_raw = _apply_field_to_data(b, np.moveaxis(fm, pe, -1), pe, -1)
+            c_m = minus_to_plus(c_m_raw, run_info, voxel_sizes)
+        else:
+            c_m = _apply_field_to_data(b, f_last, pe, -1)
 
-    compression = field_compression(field, pe_axis=pe_axis)
+    compression = field_compression(field, pe_axis=pe)
     pileup_mask = compression >= float(pileup_threshold)
     mean_c = 0.5 * (c_p + c_m)
     misfit = (

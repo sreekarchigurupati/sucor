@@ -214,7 +214,7 @@ def test_lone_b0_is_not_moved_or_eddy_corrected():
     )
     zero_field = np.zeros(base.shape, dtype=np.float64)
     out, _, _ = sucor_eddy.eddy_correct_series(
-        series, bvals, dirs, zero_field, -3, n_iter=1, n_workers=1, verbose=False
+        series, bvals, dirs, zero_field, 0, n_iter=1, n_workers=1, verbose=False
     )
     assert_allclose(out[..., 0], series[..., 0].astype(np.float32), atol=1e-5)
 

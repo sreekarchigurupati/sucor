@@ -98,7 +98,7 @@ print(len(set(h)))
     assert out.strip().endswith("1"), out
 
 
-def test_stages_run_with_single_threaded_blas(monkeypatch):
+def test_stages_run_with_single_threaded_blas():
     """Stages 3 and 4 run with BLAS on one thread (a multithreaded BLAS pool spinning beside
     SUCOR's threads slows them down), and the limit is lifted after."""
     threadpoolctl = pytest.importorskip("threadpoolctl")

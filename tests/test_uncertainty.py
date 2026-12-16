@@ -85,6 +85,38 @@ def test_estimate_uncertainty_validation():
         S.estimate_uncertainty(a, b, pileup_threshold=0.0)
     with pytest.raises(ValueError, match="pileup_threshold"):
         S.estimate_uncertainty(a, b, pileup_threshold=1.2)
+    for bad in (-1, 3, 5):
+        with pytest.raises(ValueError, match="pe_axis"):
+            S.estimate_uncertainty(a, b, pe_axis=bad)
+        with pytest.raises(ValueError, match="pe_axis"):
+            S.sucor(a, b, pe_axis=bad, verbose=False)
+    for bad in (True, 1.5):
+        with pytest.raises(TypeError, match="pe_axis"):
+            S.estimate_uncertainty(a, b, pe_axis=bad)
+
+
+def test_estimate_uncertainty_misfit_independent_of_field_scale():
+    a, b, _ = _synthetic_pair(shape=(20, 20, 14), noise=0.02)
+    kw = dict(
+        pe_axis=0, voxel_sizes=[2.0, 2.0, 2.0],
+        align_arms=False, harmonize_gain=False, refine=False,
+    )
+    obs_ref = S.estimate_uncertainty(a, b, **kw)
+    for scale in (0.6, 1.5):
+        obs_s = S.estimate_uncertainty(a, b, field_scale=scale, **kw)
+        assert np.array_equal(obs_s["misfit"], obs_ref["misfit"])
+        info_s = {}
+        cp_s, cm_s, f_s, _ = S.sucor(
+            a, b, field_scale=scale, info_out=info_s, verbose=False, **kw
+        )
+        assert np.array_equal(
+            obs_s["compression"], S.field_compression(f_s, pe_axis=0)
+        )
+        obs_from_scaled = S.estimate_uncertainty(
+            a, b, field=f_s, corr_plus=cp_s, corr_minus=cm_s,
+            info=info_s, field_scale=scale, **kw
+        )
+        assert np.array_equal(obs_from_scaled["misfit"], obs_ref["misfit"])
 
 
 def test_cli_observability_and_uncertainty(tmp_path):

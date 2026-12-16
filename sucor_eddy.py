@@ -71,16 +71,20 @@ def _qspace_kernel(theta, bvals, is_dir, l_ang, l_b, mix):
     """How strongly the signals of two volumes are related (the covariance, for unit
     signal variance).
 
-        k(i,j) = [(1-mix) + mix * exp(-theta^2 / (2 l_ang^2))]
+        k(i,j) = [(1-mix) + mix * exp(-sin(theta)^2 / (2 l_ang^2))]
                  * exp(-(b_i-b_j)^2 / (2 l_b^2))
 
+    Because ``sin(theta)^2 = 1 - <g_i, g_j>^2 = 0.5 * ||g_i g_i^T - g_j g_j^T||_F^2``
+    is a squared Euclidean distance on the antipodally symmetric embedding ``g -> g g^T``,
+    the angular factor is unconditionally positive semi-definite for every ``l_ang > 0``
+    while matching ``exp(-theta^2 / (2 l_ang^2))`` at small angles.
+
     ``mix`` sets the weight of the angular term, which applies only when both volumes
-    have a direction; a b0 and a DWI share only the ``1 - mix`` term. `theta`
-    already ignores the sign of the directions."""
+    have a direction; a b0 and a DWI share only the ``1 - mix`` term."""
     b = np.asarray(bvals, dtype=np.float64)
     db = (b[:, None] - b[None, :]) / max(l_b, 1e-6)
     bterm = np.exp(-0.5 * db * db)
-    ang = np.exp(-0.5 * (theta / max(l_ang, 1e-6)) ** 2)
+    ang = np.exp(-0.5 * (np.sin(theta) / max(l_ang, 1e-6)) ** 2)
     dd = is_dir[:, None] & is_dir[None, :]
     ater = (1.0 - mix) + mix * np.where(dd, ang, ~is_dir[:, None] & ~is_dir[None, :])
     return ater * bterm
@@ -92,6 +96,7 @@ def _fit_gp_hyperparams(S_sub, theta, bvals, is_dir):
     The kernel is the same for every voxel, so the likelihood of a sample of voxels
     depends only on K and on the matrix G = S_sub @ S_sub.T / n_vox. The signal variance
     has a closed form. Returns a dict of the fitted values."""
+    from scipy.linalg import cho_solve
     from scipy.optimize import minimize
 
     N = S_sub.shape[0]
@@ -109,8 +114,7 @@ def _fit_gp_hyperparams(S_sub, theta, bvals, is_dir):
             return 1e12
         # profile signal variance s2 = tr(K^{-1} G) / N ; NLL up to const:
         #   N/2 logdet K + nv*N/2 log(s2) + const
-        Kinv_G = np.linalg.solve(K, G)
-        s2 = np.trace(Kinv_G) / N
+        s2 = np.trace(cho_solve((L, True), G)) / N
         if not np.isfinite(s2) or s2 <= 0:
             return 1e12
         logdet = 2.0 * np.log(np.diag(L)).sum()
@@ -175,9 +179,12 @@ def _gp_leave_one_out(S, bvals, bvecs, *, max_fit_voxels=4000, rng_seed=0):
     idx = rng.choice(nv, size=min(max_fit_voxels, nv), replace=False)
     hyper = _fit_gp_hyperparams(Sc[:, idx], theta, bvals, is_dir)
 
+    from scipy.linalg import cho_solve
+
     K = _qspace_kernel(theta, bvals, is_dir, hyper["l_ang"], hyper["l_b"], hyper["mix"])
     K = K + hyper["noise"] * np.eye(N)
-    Kinv = np.linalg.inv(K)
+    L = np.linalg.cholesky(K)
+    Kinv = cho_solve((L, True), np.eye(N))
     diag = np.diag(Kinv)[:, None]  # (N, 1)
     loo = Kinv @ Sc  # alpha, (N, n_vox)
     loo /= diag
@@ -515,6 +522,7 @@ def estimate_volume_eddy_field(acq, pred, pe_axis, *, field_model="linear"):
     field : ndarray
         Displacement along PE in voxels, with the PE axis last.
     """
+    pe_axis = _S._check_pe_axis(pe_axis)
     field, cdf, a_shape = _fit_volume_eddy_field(
         acq, pred, pe_axis, field_model=field_model
     )
@@ -911,7 +919,7 @@ def eddy_correct_series(
 
     series = np.asarray(series)  # volumes go to float64 one at a time
     X, Y, Z, N = series.shape
-    pe_axis %= 3
+    pe_axis = _S._check_pe_axis(pe_axis)
     bvecs = np.asarray(bvecs, dtype=np.float64)
     if bvecs.shape[0] != 3:
         bvecs = bvecs.T
@@ -1160,6 +1168,7 @@ def eddy_correct_pair(
     --------
     eddy_correct_series, mean_b0_pair, sucor.sucor
     """
+    pe_axis = _S._check_pe_axis(pe_axis)
     plus_full, minus_full = np.asarray(data_plus), np.asarray(data_minus)
     voxel_size = _S._float_voxel_sizes(voxel_sizes)
     field_minus, prealign = np.asarray(field), None

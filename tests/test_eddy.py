@@ -212,3 +212,16 @@ if __name__ == "__main__":
         os.unlink(f.name)
     assert r.returncode == 0, r.stderr[-2000:]
     assert r.stdout.strip().endswith("IDENTICAL"), r.stdout
+
+
+def test_qspace_kernel_positive_semidefinite():
+    rng = np.random.default_rng(7)
+    bvals = np.array([0.0, 0.0, 0.0] + [1000.0] * 30 + [2000.0] * 30)
+    bvecs = rng.standard_normal((3, len(bvals)))
+    bvecs /= np.linalg.norm(bvecs, axis=0)
+    bvecs[:, :3] = 0.0
+    theta, is_dir = sucor_eddy._angular_gram(bvecs)
+    for l_ang in (0.1, 0.3, 0.5, 1.0, 1.5, 2.0, 5.0):
+        for mix in (0.0, 0.5, 1.0):
+            K = sucor_eddy._qspace_kernel(theta, bvals, is_dir, l_ang, 1000.0, mix)
+            assert np.linalg.eigvalsh(K).min() > -1e-12
