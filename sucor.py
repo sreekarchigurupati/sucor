@@ -2778,6 +2778,65 @@ def sucor(img_plus, img_minus, pe_axis=0, *, voxel_sizes=None, device="cpu", ver
     return corrected_plus, corrected_minus, np.moveaxis(field, -1, pe), np.moveaxis(jacobian_pe_last, -1, pe)
 
 
+def sucor_bold(
+    bold,
+    fmap_plus,
+    fmap_minus,
+    pe_axis=0,
+    bold_pe_direction="plus",
+    voxel_sizes=None,
+    field_scale=1.0,
+    jacobian_modulation=False,
+    info_out=None,
+    **kw,
+):
+    """Susceptibility distortion correction of an fMRI BOLD series.
+
+    Estimates the displacement field from an opposite-PE spin-echo fieldmap pair
+    (``fmap_plus``, ``fmap_minus``) and applies it directly to ``bold``, handling
+    PE polarity (including the Stage-0 PE- frame field when
+    ``bold_pe_direction='minus'``), readout-time rescaling, and gradient-echo
+    Jacobian omission in one call.
+
+    Returns ``(corrected_bold, field, jacobian)``, where ``field`` and
+    ``jacobian`` are in the frame of ``bold_pe_direction``.
+    """
+    if bold_pe_direction not in ("plus", "minus"):
+        raise ValueError(
+            f"bold_pe_direction must be 'plus' or 'minus', not {bold_pe_direction!r}"
+        )
+    bold_arr = np.asarray(bold)
+    fplus_arr = np.asarray(fmap_plus)
+    if bold_arr.ndim not in (3, 4):
+        raise ValueError("bold must be 3-D or 4-D")
+    if bold_arr.shape[:3] != fplus_arr.shape[:3]:
+        raise ValueError(
+            f"bold {bold_arr.shape[:3]} and fmap_plus {fplus_arr.shape[:3]} "
+            "are on different grids"
+        )
+    pe = _check_pe_axis(pe_axis)
+    info = info_out if info_out is not None else {}
+    c_plus, c_minus, field, jacobian = sucor(
+        fmap_plus,
+        fmap_minus,
+        pe_axis=pe,
+        voxel_sizes=voxel_sizes,
+        apply_plus=bold_arr if bold_pe_direction == "plus" else None,
+        apply_minus=bold_arr if bold_pe_direction == "minus" else None,
+        field_scale=field_scale,
+        jacobian_modulation=jacobian_modulation,
+        info_out=info,
+        **kw,
+    )
+    info["field_plus"] = field
+    if bold_pe_direction == "minus":
+        saved_field = info.get("field_minus", field)
+        fm_pe_last = np.moveaxis(np.asarray(saved_field, dtype=np.float64), pe, -1)
+        saved_jac = 2.0 - np.moveaxis(compute_jacobian_map(fm_pe_last), -1, pe)
+        return c_minus, saved_field, saved_jac
+    return c_plus, field, jacobian
+
+
 # ============================================================================
 # Several pairs at once
 # ============================================================================
@@ -3031,6 +3090,24 @@ def _sidecar_path(nifti_path):
     return nifti_path + ".json"
 
 
+def _resolve_gradient_file(nifti_path, explicit_path, extensions):
+    """Return ``explicit_path`` if given, else probe sibling gradient files next to ``nifti_path``."""
+    if explicit_path:
+        return explicit_path
+    base = os.path.abspath(str(nifti_path))
+    for ext in (".nii.gz", ".nii"):
+        if base.endswith(ext):
+            base = base[: -len(ext)]
+            break
+    else:
+        base = os.path.splitext(base)[0]
+    for ext in extensions:
+        candidate = base + ext
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
 def _sidecar_readout(nifti_path):
     """TotalReadoutTime (seconds) from the BIDS JSON sidecar of ``nifti_path``, or None
     if there is no usable value."""
@@ -3278,20 +3355,19 @@ def main():
                          "is moved onto the PE+ grid by the Stage 0 motion first.")
     ap.add_argument("--eddy-iters", type=int, default=2,
                     help="--eddy: outer iterations of the correction (default 2).")
-    ap.add_argument("--bvals-plus", help="bvals for --plus (needed with --eddy)")
-    ap.add_argument("--bvecs-plus", help="bvecs for --plus (needed with --eddy)")
-    ap.add_argument("--bvals-minus", help="bvals for --minus (needed with --eddy)")
-    ap.add_argument("--bvecs-minus", help="bvecs for --minus (needed with --eddy)")
-    ap.add_argument("--observability", action="store_true",
-                    help="Also write per-voxel observability maps (*_compression.nii.gz, "
-                         "*_pileup_mask.nii.gz, *_misfit.nii.gz).")
-    ap.add_argument("--uncertainty", type=int, default=0, metavar="K",
-                    help="Run K noise-perturbed solves (K >= 2) to estimate per-voxel field "
-                         "standard deviation (*_field_sd.nii.gz) alongside observability maps.")
-    ap.add_argument("--pileup-threshold", type=float, default=0.85,
-                    help="One-sided max |du/dPE| threshold for *_pileup_mask.nii.gz (default 0.85).")
-    ap.add_argument("--uncertainty-seed", type=int, default=0,
-                    help="Random seed for --uncertainty noise perturbations (default 0).")
+    ap.add_argument("--bvals-plus",
+                    help="bvals for --plus (with --eddy: auto-discovered next to --plus if omitted)")
+    ap.add_argument("--bvecs-plus",
+                    help="bvecs for --plus (with --eddy: auto-discovered next to --plus if omitted)")
+    ap.add_argument("--bvals-minus",
+                    help="bvals for --minus (with --eddy: auto-discovered next to --minus if omitted)")
+    ap.add_argument("--bvecs-minus",
+                    help="bvecs for --minus (with --eddy: auto-discovered next to --minus if omitted)")
+    ap.add_argument("--uncertainty", action="store_true",
+                    help="Also write per-voxel observability and field uncertainty maps "
+                         "(*_compression.nii.gz, *_pileup_mask.nii.gz, *_misfit.nii.gz, "
+                         "*_field_sd.nii.gz) using default parameters (8 noise repeats, "
+                         "pile-up threshold 0.85, seed 0).")
     ap.add_argument("--config", metavar="FILE",
                     help="TOML or JSON file of settings. [options]: any option of this "
                          "command, by its long name with underscores (tau_charb = 2.0, "
@@ -3322,20 +3398,28 @@ def main():
         if args.n_cpus < 1:
             ap.error("--n-cpus must be a positive integer")
         os.environ["SUCOR_N_CPUS"] = str(args.n_cpus)
-    if args.uncertainty < 0 or args.uncertainty == 1:
-        ap.error("--uncertainty must be 0 or at least 2")
-    if not (0.0 < args.pileup_threshold <= 1.0):
-        ap.error("--pileup-threshold must lie in (0, 1]")
     if not args.plus or not args.minus:
         ap.error("--plus and --minus are required")
     if args.mode == "fmri" and not args.bold:
         ap.error("--bold is required in fmri mode")
     if args.eddy and args.mode == "dmri":
+        explicit_all = all(
+            getattr(args, n) is not None
+            for n in ("bvals_plus", "bvecs_plus", "bvals_minus", "bvecs_minus")
+        )
+        args.bvals_plus = _resolve_gradient_file(args.plus, args.bvals_plus, (".bval", ".bvals"))
+        args.bvecs_plus = _resolve_gradient_file(args.plus, args.bvecs_plus, (".bvec", ".bvecs"))
+        args.bvals_minus = _resolve_gradient_file(args.minus, args.bvals_minus, (".bval", ".bvals"))
+        args.bvecs_minus = _resolve_gradient_file(args.minus, args.bvecs_minus, (".bvec", ".bvecs"))
         missing = [n for n in ("bvals_plus", "bvecs_plus", "bvals_minus", "bvecs_minus")
                    if getattr(args, n) is None]
         if missing:
-            ap.error("--eddy needs --"
-                     + ", --".join(m.replace("_", "-") for m in missing))
+            ap.error("--eddy could not find --"
+                     + ", --".join(m.replace("_", "-") for m in missing)
+                     + "; place matching .bval/.bvec files next to --plus/--minus or pass them explicitly")
+        if not explicit_all:
+            print(f"Eddy gradient files: plus=({args.bvals_plus}, {args.bvecs_plus}), "
+                  f"minus=({args.bvals_minus}, {args.bvecs_minus})")
     if args.eddy_iters < 1:
         ap.error("--eddy-iters must be a positive integer")
 
@@ -3435,7 +3519,6 @@ def main():
     vox = list(np.sqrt((plus_aff[:3, :3] ** 2).sum(axis=0)))
 
     # fmri mode: the field of the fieldmap pair is applied to the BOLD series
-    apply_plus = apply_minus = None
     bold = bold_aff = bold_img = None
     if args.mode == "fmri":
         bold, bold_aff, bold_img = load_full(args.bold)
@@ -3443,8 +3526,6 @@ def main():
             _check_same_grid(plus_img, bold_img)
         except ValueError as e:
             ap.error(str(e))
-        apply_plus = bold if args.bold_pe == "plus" else None
-        apply_minus = bold if args.bold_pe == "minus" else None
 
     eddy = args.eddy and args.mode == "dmri"
     if eddy:
@@ -3456,8 +3537,7 @@ def main():
         plus, minus = sucor_eddy.mean_b0_pair(plus_full, minus_full, bvals_plus, bvals_minus)
 
     info = {}
-    c_plus, c_minus, field, jacobian = sucor(
-        plus, minus,
+    common_kw = dict(
         pe_axis=args.pe_axis,
         tau_charb=args.tau_charb,
         refine=not args.no_refine,
@@ -3466,26 +3546,20 @@ def main():
         harmonize_gain=not args.no_gain,
         voxel_sizes=vox,
         device=args.device,
-        apply_plus=apply_plus,
-        apply_minus=apply_minus,
         field_scale=field_scale,
-        jacobian_modulation=args.mode != "fmri" or args.bold_jacobian,
-        info_out=info,
     )
 
-    def _save_uncertainty(c_p_arg, c_m_arg, *, applied_field=None):
-        if not (args.observability or args.uncertainty >= 2):
+    def _save_uncertainty(field_plus, c_p_arg, c_m_arg, *, applied_field=None):
+        if not args.uncertainty:
             return
         unc = estimate_uncertainty(
             plus, minus,
-            field=field,
+            field=field_plus,
             corr_plus=c_p_arg,
             corr_minus=c_m_arg,
             pe_axis=args.pe_axis,
             voxel_sizes=vox,
-            n_samples=args.uncertainty,
-            pileup_threshold=args.pileup_threshold,
-            seed=args.uncertainty_seed,
+            n_samples=8,
             info=info,
             tau_charb=args.tau_charb,
             refine=not args.no_refine,
@@ -3497,7 +3571,7 @@ def main():
         )
         if applied_field is not None:
             unc["compression"] = field_compression(applied_field, pe_axis=args.pe_axis)
-            unc["pileup_mask"] = unc["compression"] >= args.pileup_threshold
+            unc["pileup_mask"] = unc["compression"] >= unc["pileup_threshold"]
         save(f"{stems['pair']}_compression.nii.gz", unc["compression"], plus_aff)
         save(f"{stems['pair']}_pileup_mask.nii.gz", unc["pileup_mask"], plus_aff, dtype=np.uint8)
         save(f"{stems['pair']}_misfit.nii.gz", unc["misfit"], plus_aff)
@@ -3505,24 +3579,25 @@ def main():
             save(f"{stems['pair']}_field_sd.nii.gz", unc["field_sd"], plus_aff)
 
     if args.mode == "fmri":
-        minus_bold = args.bold_pe == "minus"
-        saved_field = info.get("field_minus", field) if minus_bold else field
-        if minus_bold:
-            fm_pe_last = np.moveaxis(np.asarray(saved_field, dtype=np.float64), args.pe_axis, -1)
-            saved_jac = 2.0 - np.moveaxis(compute_jacobian_map(fm_pe_last), -1, args.pe_axis)
-        else:
-            saved_jac = jacobian
-        save(
-            f"{stems['bold']}_corrected.nii.gz",
-            c_plus if args.bold_pe == "plus" else c_minus,
-            bold_aff,
-            header=bold_img.header,
+        c_bold, saved_field, saved_jac = sucor_bold(
+            bold, plus, minus,
+            bold_pe_direction=args.bold_pe,
+            jacobian_modulation=args.bold_jacobian,
+            info_out=info,
+            **common_kw,
         )
+        save(f"{stems['bold']}_corrected.nii.gz", c_bold, bold_aff, header=bold_img.header)
         save(f"{stems['pair']}_field.nii.gz", saved_field, plus_aff)
         save(f"{stems['pair']}_jacobian.nii.gz", saved_jac, plus_aff)
-        _save_uncertainty(None, None, applied_field=saved_field)
+        _save_uncertainty(info["field_plus"], None, None, applied_field=saved_field)
         print(f"Saved to {args.out_dir}/")
         return
+
+    c_plus, c_minus, field, jacobian = sucor(
+        plus, minus,
+        info_out=info,
+        **common_kw,
+    )
 
     if eddy:
         plus_ec, minus_ec, bvecs_lr_rot, bvecs_minus_rot = sucor_eddy.eddy_correct_pair(
@@ -3546,7 +3621,7 @@ def main():
         save(f"{stems['minus']}_corrected.nii.gz", c_minus, minus_aff, header=minus_img.header)
     save(f"{stems['pair']}_field.nii.gz", field, plus_aff)
     save(f"{stems['pair']}_jacobian.nii.gz", jacobian, plus_aff)
-    _save_uncertainty(c_plus, c_minus)
+    _save_uncertainty(field, c_plus, c_minus)
     print(f"Saved to {args.out_dir}/")
 
 

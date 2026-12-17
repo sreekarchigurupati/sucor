@@ -131,7 +131,7 @@ def test_cli_observability_and_uncertainty(tmp_path):
         sys.executable, S.__file__,
         "--plus", str(p_plus), "--minus", str(p_minus),
         "--pe-axis", "0", "--no-align-arms", "--no-gain", "--no-refine",
-        "--uncertainty", "2", "--pileup-threshold", "0.80",
+        "--uncertainty",
         "--out-dir", str(out), "--prefix", "test",
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)

@@ -110,3 +110,46 @@ def test_field_scale_scales_the_field_that_is_applied():
     moved_half = np.abs(half_plus - plus).mean()
     moved_full = np.abs(full_plus - plus).mean()
     assert 0.3 * moved_full < moved_half < 0.8 * moved_full
+
+
+def test_sucor_bold_direct_api():
+    plus, minus, _, _ = _make_pair()
+    bold_4d = np.stack([plus, 0.9 * plus], axis=-1).astype(np.float32)
+    kw = {"pe_axis": 0, "voxel_sizes": VOX, "verbose": False,
+          "refine": False, "align_arms": False, "harmonize_gain": False}
+
+    c_ge, f_ge, j_ge = S.sucor_bold(bold_4d, plus, minus, field_scale=0.6, **kw)
+    assert c_ge.shape == bold_4d.shape
+    assert c_ge.dtype == bold_4d.dtype
+    assert f_ge.shape == plus.shape and j_ge.shape == plus.shape
+
+    c_se, f_se, _ = S.sucor_bold(
+        bold_4d, bold_4d[..., 0], minus, field_scale=0.6, jacobian_modulation=True, **kw
+    )
+    exp_se, _, exp_f, _ = S.sucor(bold_4d, minus, field_scale=0.6, **kw)
+    np.testing.assert_array_equal(c_se, exp_se)
+    np.testing.assert_array_equal(f_se, exp_f)
+
+    # Minus polarity with inter-arm motion uses PE- frame field automatically
+    from scipy.ndimage import shift as ndshift
+    moved_minus = ndshift(minus, (0.0, -1.5, 2.0), order=1)
+    info_b = {}
+    c_m, f_m, j_m = S.sucor_bold(
+        moved_minus, plus, moved_minus, pe_axis=0, bold_pe_direction="minus",
+        voxel_sizes=VOX, jacobian_modulation=True, refine=False,
+        harmonize_gain=False, verbose=False, info_out=info_b,
+    )
+    info_s = {}
+    _, exp_m, exp_fp, _ = S.sucor(
+        plus, moved_minus, pe_axis=0, voxel_sizes=VOX, refine=False,
+        harmonize_gain=False, verbose=False, info_out=info_s,
+    )
+    np.testing.assert_array_equal(c_m, exp_m)
+    np.testing.assert_array_equal(f_m, info_s["field_minus"])
+    np.testing.assert_array_equal(info_b["field_plus"], exp_fp)
+    assert j_m.shape == plus.shape
+
+    with pytest.raises(ValueError, match="bold_pe_direction"):
+        S.sucor_bold(plus, plus, minus, bold_pe_direction="invalid")
+    with pytest.raises(ValueError, match="different grids"):
+        S.sucor_bold(plus[:8, :8, :8], plus, minus)

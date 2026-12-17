@@ -132,17 +132,17 @@ on any GPU with a Vulkan, Metal or Direct3D 12 driver. The other stages run on t
 
 ### Diffusion with eddy and motion correction
 
-This needs two full diffusion series and bvals/bvecs for each.
-With `--eddy`, it writes the fully corrected 4-D series
-`dwi_LR_corrected.nii.gz` and `dwi_RL_corrected.nii.gz`, both on the PE+
-grid, along with the matching rotated b-vectors and b-values
+This needs two full diffusion series and bvals/bvecs for each. Matching
+`.bval` and `.bvec` files next to `--plus` and `--minus` are discovered
+automatically (or can be passed explicitly with `--bvals-plus`, `--bvecs-plus`,
+`--bvals-minus`, `--bvecs-minus`). With `--eddy`, it writes the fully corrected
+4-D series `dwi_LR_corrected.nii.gz` and `dwi_RL_corrected.nii.gz`, both on the
+PE+ grid, along with the matching rotated b-vectors and b-values
 `dwi_LR_corrected.bvec` / `dwi_LR_corrected.bval` and
 `dwi_RL_corrected.bvec` / `dwi_RL_corrected.bval`:
 
 ```bash
-uv run python sucor.py --plus dwi_LR.nii.gz --minus dwi_RL.nii.gz --eddy \
-    --bvals-plus LR.bval --bvecs-plus LR.bvec \
-    --bvals-minus RL.bval --bvecs-minus RL.bvec
+uv run python sucor.py --plus dwi_LR.nii.gz --minus dwi_RL.nii.gz --eddy
 ```
 
 This is the data-driven method of the paper (`sucor_eddy.py`): each volume is
@@ -188,23 +188,24 @@ not the other is an error, since no ratio can be formed.
 
 ### Per-voxel observability and uncertainty maps
 
-Add `--observability` to write per-voxel physical observability maps at negligible
-extra cost, or `--uncertainty K` (`K >= 2`, e.g. `8`) to also estimate per-voxel
-field noise standard deviation over `K` noise-perturbed solves:
+Add `--uncertainty` to write per-voxel physical observability maps and field
+noise standard deviation using the default parameters (8 noise-perturbed
+solves, pile-up threshold 0.85, seed 0):
 
 ```bash
-sucor --plus dwi_LR.nii.gz --minus dwi_RL.nii.gz --observability
-sucor --plus dwi_LR.nii.gz --minus dwi_RL.nii.gz --uncertainty 8 --pileup-threshold 0.85
+sucor --plus dwi_LR.nii.gz --minus dwi_RL.nii.gz --uncertainty
 ```
 
 Outputs written alongside the corrected volumes:
 
 - `*_compression.nii.gz`: one-sided max PE strain `max(|u[i+1]-u[i]|, |u[i]-u[i-1]|)`.
-- `*_pileup_mask.nii.gz`: binary mask (`uint8`) where `compression >= --pileup-threshold`.
+- `*_pileup_mask.nii.gz`: binary mask (`uint8`) where `compression >= 0.85`.
 - `*_misfit.nii.gz`: smoothed relative residual between corrected opposite-PE b0 images.
-- `*_field_sd.nii.gz` (`--uncertainty K` only): per-voxel displacement s.d. (voxels) across `K` noise repeats.
+- `*_field_sd.nii.gz`: per-voxel displacement s.d. (voxels) across 8 noise repeats.
 
-From Python, call `sucor.field_compression(field, pe_axis=...)` or `sucor.estimate_uncertainty(...)`.
+For custom sample counts or thresholds from Python, call
+`sucor.field_compression(field, pe_axis=...)` or `sucor.estimate_uncertainty(...)`.
+For direct fMRI BOLD correction in Python, call `sucor.sucor_bold(bold, fmap_plus, fmap_minus, ...)`.
 
 ## Correcting a cohort in parallel
 

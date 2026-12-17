@@ -86,6 +86,23 @@ def test_eddy_iters_is_passed_through(cli_inputs, monkeypatch):
     assert all(kw["n_iter"] == 3 for _, kw in calls["eddy"])
 
 
+def test_eddy_auto_discovers_sibling_bvals_bvecs(cli_inputs, monkeypatch):
+    d, _ = cli_inputs
+    calls = {}
+    monkeypatch.setattr(sucor, "sucor", _stub_sucor(calls))
+    monkeypatch.setattr(sucor_eddy, "eddy_correct_series", _stub_eddy(calls))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["sucor", "--plus", str(d / "plus.nii.gz"), "--minus", str(d / "minus.nii.gz"),
+         "--out-dir", str(d / "out_auto"), "--pe-axis", "0", "--eddy"],
+    )
+    sucor.main()
+    assert len(calls["eddy"]) == 2
+    assert (d / "out_auto" / "plus_corrected.nii.gz").exists()
+    assert (d / "out_auto" / "minus_corrected.bvec").exists()
+
+
 def test_pair_passes_minus_series_raw_with_prealign_for_single_interpolation(monkeypatch):
     rng = np.random.default_rng(1)
     vox = [1.25, 1.25, 1.25]
